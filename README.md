@@ -1,55 +1,83 @@
-# phone-photo-cleaner
+# Phone Photo Cleaner
 
-Find unwanted photos on an Android phone over ADB: blurry shots, copies, and weaker frames from the same burst. The tool scores each group and keeps the best copy, including group shots where more people have their eyes open.
+Local Android photo cleanup over ADB. Photos stay on this computer. Nothing is uploaded. Confirmed deletes move files into `PhonePhotoCleanerTrash` on the phone so a mistaken choice can be undone.
 
-Nothing is deleted until you review the plan and confirm.
+## Install
 
-## What it uses
-
-- ADB for inventory, pull, and delete
-- Perceptual hashing for copies and near-duplicates
-- Laplacian sharpness for blur, scored on faces when they are present
-- MediaPipe face landmarks and eye-aspect ratio for closed eyes
-
-This repo is a new project. It borrows the usual local CV approach from tools like [imagededup](https://github.com/idealo/imagededup) and small photo-cullers, and adds the phone workflow those tools lack.
-
-## Setup
+Python 3.10 or newer, plus Android platform tools.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+# macOS
+brew install android-platform-tools
+
+# Linux
+# install the adb or android-tools package for your distribution
+
+# Windows
+# install Android platform-tools and add adb.exe to PATH
 ```
 
-USB debugging must be enabled, and `adb devices` must show the phone as `device`.
+Then install the app:
 
-## Usage
+```bash
+git clone https://github.com/dedarritchon/phone-photo-cleaner.git
+cd phone-photo-cleaner
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+On Windows, activate with `.venv\Scripts\activate`.
+
+## Connect the phone
+
+1. Enable Developer options and USB debugging.
+2. Plug in the phone and accept the USB debugging prompt.
+3. Confirm the device is authorized:
+
+```bash
+adb devices
+```
+
+## Clean photos
+
+```bash
+ppc start
+```
+
+`ppc start` waits for an authorized phone, analyzes the first 1,000 photos, and opens the review page at `http://127.0.0.1:8765/`.
+
+On the review page you can:
+
+- Connect or switch the phone if it disconnects.
+- Inspect groups, including red-tinted groups that need a closer look.
+- Click a photo for a larger preview and use the arrow keys to move through the group.
+- Uncheck anything you want to keep.
+- Load the next batch.
+- Confirm a delete. The page shows the file count and reclaimable space again before anything moves.
+
+`ppc review` opens the same page even before the first scan. Use **Start scan** after the phone is connected.
+
+## Command-line path
 
 ```bash
 ppc devices
 ppc inventory
-ppc analyze --limit 50
-ppc analyze
-ppc delete
-```
-
-Review `data/plan.md` first. To delete the proposed copies:
-
-```bash
+ppc analyze --limit 1000
+ppc review
+ppc delete              # dry run
 ppc delete --apply --yes
 ```
 
-Default scan paths:
+`ppc delete` stays a dry run unless both `--apply` and `--yes` are present.
 
-- `/sdcard/DCIM/Camera`
-- `/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images`
+## Privacy
 
-## Agent skill
+- Analysis runs locally.
+- Cached previews live in `data/` and are gitignored.
+- The face model is downloaded once from the MediaPipe model host into `~/.cache/phone-photo-cleaner/`.
+- If that download fails, analysis stops instead of scoring photos without an eye check.
 
-The skill lives in [`skills/phone-photo-cleaner/SKILL.md`](skills/phone-photo-cleaner/SKILL.md). Point your agent at that file when you want it to run this workflow.
+## License
 
-## Tests
-
-```bash
-pytest
-```
+MIT

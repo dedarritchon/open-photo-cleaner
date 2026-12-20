@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import shlex
 import shutil
 import subprocess
+import tarfile
+from collections import defaultdict
 from pathlib import Path
 
 
@@ -57,6 +61,29 @@ def list_devices() -> list[dict[str, str]]:
     return devices
 
 
+def device_snapshot(serial: str | None = None) -> dict:
+    try:
+        devices = list_devices()
+    except AdbError as exc:
+        return {
+            "connected": False,
+            "serial": serial,
+            "devices": [],
+            "error": str(exc),
+        }
+    ready = [device for device in devices if device.get("state") == "device"]
+    connected = bool(serial) and any(device["serial"] == serial for device in ready)
+    if not serial and len(ready) == 1:
+        connected = True
+        serial = ready[0]["serial"]
+    return {
+        "connected": connected,
+        "serial": serial,
+        "devices": devices,
+        "error": "",
+    }
+
+
 def require_device(serial: str | None = None) -> str:
     devices = [d for d in list_devices() if d["state"] == "device"]
     if serial:
@@ -103,10 +130,79 @@ def list_images(serial: str, remote_dirs: list[str]) -> list[dict[str, str | int
     return files
 
 
+def run_adb_bytes(args: list[str], serial: str | None = None, timeout: int = 300) -> bytes:
+    cmd = [adb_bin()]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(args)
+    try:
+        result = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AdbError(f"adb timed out: {' '.join(cmd)}") from exc
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or b"").decode("utf-8", "replace").strip()
+        raise AdbError(err or f"adb failed: {' '.join(cmd)}")
+    return result.stdout
+
+
 def pull_file(serial: str, remote_path: str, local_path: Path) -> None:
     local_path.parent.mkdir(parents=True, exist_ok=True)
     run_adb(["pull", remote_path, str(local_path)], serial=serial, timeout=180)
 
 
+def pull_files_tar(
+    serial: str,
+    remotes: list[str],
+    destinations: dict[str, Path],
+    chunk_size: int = 40,
+    progress_cb=None,
+) -> None:
+    """Pull many files in a few tar streams instead of one adb process per photo."""
+    by_parent: dict[str, list[str]] = defaultdict(list)
+    for remote in remotes:
+        parent, _, _name = remote.rpartition("/")
+        by_parent[parent].append(remote)
+
+    done = 0
+    total = len(remotes)
+    for parent, paths in by_parent.items():
+        for start in range(0, len(paths), chunk_size):
+            chunk = paths[start : start + chunk_size]
+            names = [path.rpartition("/")[2] for path in chunk]
+            quoted = " ".join(shlex.quote(name) for name in names)
+            remote_cmd = f"cd {shlex.quote(parent)} && tar -cf - {quoted}"
+            payload = run_adb_bytes(["exec-out", remote_cmd], serial=serial, timeout=600)
+            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
+                for remote, name in zip(chunk, names):
+                    member = archive.getmember(name)
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise AdbError(f"tar stream missing {remote}")
+                    dest = destinations[remote]
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(extracted.read())
+                    done += 1
+                    if progress_cb:
+                        progress_cb(done, total, remote)
+
+
+TRASH_DIR = "/sdcard/PhonePhotoCleanerTrash"
+
+
 def delete_file(serial: str, remote_path: str) -> None:
-    run_adb(["shell", "rm", "-f", remote_path], serial=serial, timeout=60)
+    """Move a photo into an on-phone trash folder so a mistaken delete can be undone."""
+    run_adb(["shell", "mkdir", "-p", TRASH_DIR], serial=serial, timeout=30)
+    name = Path(remote_path).name
+    destination = f"{TRASH_DIR}/{name}"
+    quoted_src = shlex.quote(remote_path)
+    quoted_dst = shlex.quote(destination)
+    run_adb(
+        ["shell", f"if [ -e {quoted_dst} ]; then mv {quoted_src} {quoted_dst}.$(date +%s); else mv {quoted_src} {quoted_dst}; fi"],
+        serial=serial,
+        timeout=60,
+    )

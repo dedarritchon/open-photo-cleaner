@@ -57,3 +57,4 @@ def test_plan_keeps_sharper_copy(tmp_path: Path):
     assert plan["delete_count"] == 1
     assert plan["groups"][0]["keeper"].endswith("sharp.jpg")
     assert plan["delete_candidates"][0]["remote_path"].endswith("blurry.jpg")
+    assert plan["groups"][0]["members"][0]["local_path"]

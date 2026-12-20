@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Photo cleanup review</title>
+  <link rel="stylesheet" href="/web/app.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <p class="kicker">Phone photo cleaner</p>
+      <h1>Review what would be removed</h1>
+      <p class="lede">Keep the stronger shot. Uncheck anything you want to keep. Confirmed deletes move files to the phone trash folder.</p>
+    </div>
+    <dl class="stats" id="stats">
+      <div><dt>Remaining</dt><dd id="stat-photos">0</dd></div>
+      <div><dt>Groups</dt><dd id="stat-groups">0</dd></div>
+      <div><dt>Selected</dt><dd id="stat-selected">0</dd></div>
+      <div><dt>Deleted</dt><dd id="stat-deleted">0</dd></div>
+    </dl>
+  </header>
+
+  <section id="device" class="device">
+    <div>
+      <p id="device-copy">Checking phone connection…</p>
+      <div id="device-list" class="device-list"></div>
+    </div>
+  </section>
+
+  <section class="batch">
+    <div>
+      <p id="batch-copy">Analyzed 0 photos.</p>
+      <div id="batch-progress" class="progress" hidden>
+        <div class="track"><div id="batch-fill"></div></div>
+        <p id="batch-progress-copy">Preparing batch…</p>
+      </div>
+    </div>
+    <button id="start-scan" type="button">Start scan</button>
+    <button id="next-batch" type="button">Load next 1000</button>
+  </section>
+
+  <p id="notice" class="notice" hidden></p>
+  <main id="groups"></main>
+
+  <footer class="bar">
+    <div class="bar-main">
+      <p id="bar-copy">No photos selected for deletion.</p>
+      <div id="progress" class="progress" hidden>
+        <div class="track"><div id="progress-fill"></div></div>
+        <p id="progress-copy">Deleting 0 / 0</p>
+      </div>
+    </div>
+    <button id="apply" type="button" disabled>Delete selected from phone</button>
+  </footer>
+
+  <div id="lightbox" class="lightbox" hidden>
+    <button id="lightbox-close" type="button">Close</button>
+    <button id="lightbox-prev" type="button" aria-label="Previous photo">‹</button>
+    <img id="lightbox-image" alt="">
+    <button id="lightbox-next" type="button" aria-label="Next photo">›</button>
+    <p id="lightbox-copy"></p>
+  </div>
+
+  <dialog id="confirm">
+    <form method="dialog">
+      <h2>Move these photos to the phone trash folder?</h2>
+      <p id="confirm-copy"></p>
+      <p>They go to PhonePhotoCleanerTrash on the phone, so a mistaken delete can be undone.</p>
+      <div class="dialog-actions">
+        <button value="cancel" type="submit">Cancel</button>
+        <button id="confirm-apply" value="ok" type="submit">Delete from phone</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/web/app.js"></script>
+</body>
+</html>
