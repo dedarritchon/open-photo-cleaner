@@ -1,6 +1,6 @@
 # Phone Photo Cleaner
 
-Local Android photo cleanup over ADB. Photos stay on this computer. Nothing is uploaded. Confirmed deletes move files into `PhonePhotoCleanerTrash` on the phone so a mistaken choice can be undone.
+Local Android photo cleanup over ADB. Photos stay on this computer. Nothing is uploaded. Confirmed deletes move files into the phone Gallery trash.
 
 ## Install
 

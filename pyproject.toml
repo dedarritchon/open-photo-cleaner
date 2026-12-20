@@ -26,7 +26,7 @@ ppc = "phone_photo_cleaner.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-phone_photo_cleaner = ["web/*"]
+phone_photo_cleaner = ["web/*", "web/vendor/*", "web/fonts/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -11,6 +11,10 @@ from phone_photo_cleaner.duplicates import BURST_WINDOW_SECONDS, capture_time, g
 from phone_photo_cleaner.quality import keeper_score
 
 
+SCORE_GAP_MIN = 5.0
+SCORE_GAP_RATIO = 0.05
+
+
 def keeper_quota(group_size: int) -> int:
     """Keep more photos as a similar-shot group gets larger."""
     if group_size <= 3:
@@ -18,6 +22,12 @@ def keeper_quota(group_size: int) -> int:
     if group_size <= 6:
         return 2
     return max(2, min(group_size - 1, round(group_size * 0.2)))
+
+
+def clear_score_gap(keeper_score: float, candidate_score: float) -> bool:
+    """True when a candidate is clearly weaker than the lowest chosen keeper."""
+    gap = keeper_score - candidate_score
+    return gap > SCORE_GAP_MIN and gap / max(abs(keeper_score), 1.0) > SCORE_GAP_RATIO
 
 
 def build_plan(analyzed: list[dict], max_distance: int = 8, progress_cb=None) -> dict:
@@ -39,6 +49,7 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
         keep_count = keeper_quota(len(ranked))
         kept_paths = {item["remote_path"] for item in ranked[:keep_count]}
         keeper = ranked[0]
+        cutoff = keeper_score_from_item(ranked[keep_count - 1]) if ranked else 0.0
         keepers.extend(item["remote_path"] for item in ranked[:keep_count])
         group_decision = {
             "group_id": group_id,
@@ -51,8 +62,13 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
             reasons = []
             action = "keep"
             if item["remote_path"] not in kept_paths:
-                action = "delete"
-                reasons.append("lower_quality_copy")
+                score = keeper_score_from_item(item)
+                if clear_score_gap(cutoff, score):
+                    action = "delete"
+                    reasons.append("lower_quality_copy")
+                else:
+                    action = "review"
+                    reasons.append("score_too_close")
             elif index == 0 and len(group) > 1:
                 reasons.append("best_in_group")
             elif len(group) > 1:
@@ -64,6 +80,12 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
             if item["quality"]["blurry"] and len(group) == 1:
                 action = "review"
                 reasons.append("blurry_unique")
+            if item.get("favorite"):
+                action = "keep"
+                reasons = ["favorite"]
+                if item["remote_path"] not in keepers:
+                    keepers.append(item["remote_path"])
+                    group_decision["keepers"].append(item["remote_path"])
             member = {
                 "remote_path": item["remote_path"],
                 "local_path": item.get("local_path", ""),
@@ -74,6 +96,7 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
                 "sharpness": round(item["quality"]["sharpness"], 2),
                 "face_count": item["quality"]["face_count"],
                 "eyes_open_ratio": round(item["quality"]["eyes_open_ratio"], 2),
+                "favorite": bool(item.get("favorite")),
             }
             group_decision["members"].append(member)
             if action == "delete":
@@ -206,7 +229,7 @@ def keeper_score_from_item(item: dict) -> float:
 
 def write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
 
 
 def write_markdown(path: Path, plan: dict) -> None:

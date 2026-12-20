@@ -4,27 +4,37 @@ from __future__ import annotations
 
 import json
 import os
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
+import cv2
 from PIL import Image
 
 from phone_photo_cleaner.adb import AdbError, pull_file, pull_files_tar
 from phone_photo_cleaner.duplicates import (
-    crop_hash,
+    center_phash_bgr,
     file_sha256,
-    framing_signature,
+    framing_signature_bgr,
+    histogram_from_bgr,
     perceptual_hash_image,
     save_framing_signature,
+    serialize_histogram,
 )
 from phone_photo_cleaner.quality import FaceAnalyzer, load_bgr, score_bgr
 
 PREVIEW_MAX_SIDE = 1024
+THUMB_MAX_SIDE = 480
+WINDOW_SIZE = 100
+DEFAULT_WORKERS = 2
 _WORKER_ANALYZER: FaceAnalyzer | None = None
 
 
 def preview_path_for(preview_dir: Path, local_path: Path) -> Path:
     return preview_dir / f"{local_path.stem}.jpg"
+
+
+def thumb_path_for(thumbs_dir: Path, preview_path: Path) -> Path:
+    return thumbs_dir / f"{preview_path.stem}.jpg"
 
 
 def make_preview(local_path: Path, preview_path: Path) -> Path:
@@ -39,6 +49,17 @@ def make_preview(local_path: Path, preview_path: Path) -> Path:
         image.thumbnail((PREVIEW_MAX_SIDE, PREVIEW_MAX_SIDE))
         image.save(preview_path, "JPEG", quality=85)
     return preview_path
+
+
+def make_thumb(preview_path: Path, thumb_path: Path) -> Path:
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    if thumb_path.exists() and thumb_path.stat().st_mtime >= preview_path.stat().st_mtime:
+        return thumb_path
+    with Image.open(preview_path) as image:
+        image = image.convert("RGB")
+        image.thumbnail((THUMB_MAX_SIDE, THUMB_MAX_SIDE))
+        image.save(thumb_path, "JPEG", quality=82)
+    return thumb_path
 
 
 def framing_path_for(preview_path: Path) -> Path:
@@ -68,48 +89,97 @@ def load_score_cache(analysis_path: Path) -> dict[tuple[str, int], dict]:
     return cache
 
 
+def limit_native_threads() -> None:
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+    cv2.setNumThreads(1)
+
+
+def default_workers(requested: int | None = None) -> int:
+    if requested and requested > 0:
+        return requested
+    return DEFAULT_WORKERS
+
+
+def cleanup_originals(cache: Path, preview_dir: Path, scored: dict[tuple[str, int], dict] | None = None) -> int:
+    """Delete leftover full-size originals once a preview and score already exist."""
+    if not cache.exists():
+        return 0
+    scored_stems = {Path(remote).stem for remote, _size in scored} if scored else set()
+    removed = 0
+    for local in cache.iterdir():
+        if not local.is_file():
+            continue
+        preview = preview_dir / f"{local.stem}.jpg"
+        scored_match = not scored_stems or local.stem in scored_stems
+        if not scored_match:
+            continue
+        if not preview.exists():
+            try:
+                make_preview(local, preview)
+            except OSError:
+                continue
+        if preview.exists():
+            local.unlink()
+            removed += 1
+    return removed
+
+
 def _init_worker() -> None:
     global _WORKER_ANALYZER
+    limit_native_threads()
+    try:
+        os.nice(10)
+    except OSError:
+        pass
     _WORKER_ANALYZER = FaceAnalyzer()
 
 
 def analyze_local(job: dict) -> dict:
     local = Path(job["local_path"])
     preview = Path(job["preview_path"])
+    thumb = Path(job["thumb_path"]) if job.get("thumb_path") else None
     if not local.exists() and not preview.exists():
         raise FileNotFoundError(job["remote_path"])
-    if local.exists():
-        make_preview(local, preview)
-        sha256 = file_sha256(local)
-    else:
-        sha256 = job.get("sha256") or ""
-    with Image.open(preview) as image:
-        rgb = image.convert("RGB")
-        phash = perceptual_hash_image(rgb)
-    quality = score_bgr(
-        load_bgr(preview),
-        path=str(preview),
-        blur_threshold=job["blur_threshold"],
-        analyzer=_WORKER_ANALYZER,
-    )
-    chash = crop_hash(preview)
-    framing_path = framing_path_for(preview)
-    signature = framing_signature(preview)
-    if signature is not None:
+    sha256 = job.get("sha256") or ""
+    try:
+        if local.exists():
+            make_preview(local, preview)
+            sha256 = file_sha256(local)
+        bgr = load_bgr(preview)
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        phash = perceptual_hash_image(Image.fromarray(rgb))
+        quality = score_bgr(
+            bgr,
+            path=str(preview),
+            blur_threshold=job["blur_threshold"],
+            analyzer=_WORKER_ANALYZER,
+        )
+        framing_path = framing_path_for(preview)
+        signature = framing_signature_bgr(bgr)
         save_framing_signature(framing_path, signature)
-    if local.exists() and preview.exists() and sha256:
-        local.unlink()
-    return {
-        "remote_path": job["remote_path"],
-        "local_path": str(local),
-        "preview_path": str(preview),
-        "framing_path": str(framing_path),
-        "size": job["size"],
-        "sha256": sha256,
-        "phash": phash,
-        "chash": chash,
-        "quality": quality.to_dict(),
-    }
+        hist = serialize_histogram(histogram_from_bgr(bgr))
+        center = center_phash_bgr(bgr)
+        if thumb is not None:
+            make_thumb(preview, thumb)
+        return {
+            "remote_path": job["remote_path"],
+            "local_path": str(local),
+            "preview_path": str(preview),
+            "framing_path": str(framing_path),
+            "size": job["size"],
+            "sha256": sha256,
+            "phash": phash,
+            "hist": hist,
+            "center": center,
+            "quality": quality.to_dict(),
+        }
+    finally:
+        if local.exists() and preview.exists():
+            local.unlink()
 
 
 def analyze_files(
@@ -120,13 +190,19 @@ def analyze_files(
     analysis_path: Path,
     blur_threshold: float = 60.0,
     workers: int | None = None,
-    pull_workers: int = 3,
+    pull_workers: int = 1,
     progress_cb=None,
+    thumbs_dir: Path | None = None,
+    checkpoint_cb=None,
 ) -> list[dict]:
     cache.mkdir(parents=True, exist_ok=True)
     preview_dir.mkdir(parents=True, exist_ok=True)
-    workers = workers or max(1, min(8, (os.cpu_count() or 2) - 1))
+    thumbs_dir = thumbs_dir or preview_dir.parent / "thumbs"
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    limit_native_threads()
+    workers = default_workers(workers)
     cached_scores = load_score_cache(analysis_path)
+    cleanup_originals(cache, preview_dir, cached_scores)
 
     jobs: list[dict] = []
     reused: list[dict] = []
@@ -135,10 +211,15 @@ def analyze_files(
         size = int(item["size"])
         local = local_path_for(cache, index, remote, size)
         preview = preview_path_for(preview_dir, local)
+        thumb = thumb_path_for(thumbs_dir, preview)
         cached = cached_scores.get((remote, size))
         if cached and (preview.exists() or local.exists()):
             if not preview.exists() and local.exists():
                 make_preview(local, preview)
+            if preview.exists():
+                make_thumb(preview, thumb)
+            if local.exists() and preview.exists():
+                local.unlink()
             reused.append(
                 {
                     **cached,
@@ -155,9 +236,10 @@ def analyze_files(
                 "remote_path": remote,
                 "local_path": str(local),
                 "preview_path": str(preview),
+                "thumb_path": str(thumb),
                 "size": size,
                 "blur_threshold": blur_threshold,
-                "needs_pull": not local.exists(),
+                "needs_pull": not local.exists() and not preview.exists(),
             }
         )
 
@@ -167,15 +249,19 @@ def analyze_files(
         if progress_cb:
             progress_cb(stage, done, total, current)
 
+    missing_all = [job for job in jobs if job["needs_pull"]]
+    pulled = 0
+
     def pull_missing(missing: list[dict]) -> None:
+        nonlocal pulled
         if not missing:
             return
         destinations = {job["remote_path"]: Path(job["local_path"]) for job in missing}
+        already = pulled
 
         def on_pull(done: int, total: int, current: str) -> None:
-            report("pulling", done, total, current)
+            report("pulling", already + done, max(len(missing_all), 1), current)
 
-        report("pulling", 0, len(missing))
         try:
             pull_files_tar(
                 serial,
@@ -188,45 +274,50 @@ def analyze_files(
                 and Path(job["local_path"]).stat().st_size == int(job["size"])
                 for job in missing
             ):
+                pulled = already + len(missing)
+                report("pulling", pulled, max(len(missing_all), 1), missing[-1]["remote_path"])
                 return
         except (AdbError, OSError, KeyError):
             pass
         remaining = [job for job in missing if not Path(job["local_path"]).exists()]
-        pulled_now = len(missing) - len(remaining)
-        with ThreadPoolExecutor(max_workers=pull_workers) as pull_pool:
-            futures = {
-                pull_pool.submit(pull_file, serial, job["remote_path"], Path(job["local_path"])): job
-                for job in remaining
-            }
-            for future in as_completed(futures):
-                future.result()
-                pulled_now += 1
-                report("pulling", pulled_now, len(missing), futures[future]["remote_path"])
+        pulled = already + (len(missing) - len(remaining))
+        for job in remaining:
+            pull_file(serial, job["remote_path"], Path(job["local_path"]))
+            pulled += 1
+            report("pulling", pulled, max(len(missing_all), 1), job["remote_path"])
 
     analyzed = list(reused)
-    pulled = 0
     scored = 0
     total_jobs = len(jobs)
-    report("preparing", len(reused), len(files))
-
-    missing = [job for job in jobs if job["needs_pull"]]
-    pull_missing(missing)
-    pulled = len(missing)
-    report("pulling", pulled, max(len(missing), 1), missing[-1]["remote_path"] if missing else "")
+    report("preparing", len(files), max(len(files), 1))
+    if missing_all:
+        report("pulling", 0, len(missing_all))
+    else:
+        report("pulling", 1, 1)
+    if total_jobs:
+        report("scoring", 0, total_jobs)
+    else:
+        report("scoring", 1, 1)
 
     with ProcessPoolExecutor(
         max_workers=workers,
         initializer=_init_worker,
     ) as analyze_pool:
-        analyze_futures = [analyze_pool.submit(analyze_local, job) for job in jobs]
-        for future in as_completed(analyze_futures):
-            result = future.result()
-            analyzed.append(result)
-            scored += 1
-            report("scoring", scored, total_jobs, result["remote_path"])
-            done = len(reused) + scored
-            if done % 25 == 0 or done == len(files):
-                print(f"[{done}/{len(files)}] analyzed")
+        for start in range(0, len(jobs), WINDOW_SIZE):
+            window = jobs[start : start + WINDOW_SIZE]
+            pull_missing([job for job in window if job["needs_pull"]])
+            analyze_futures = [analyze_pool.submit(analyze_local, job) for job in window]
+            for future in as_completed(analyze_futures):
+                result = future.result()
+                analyzed.append(result)
+                scored += 1
+                report("scoring", scored, total_jobs, result["remote_path"])
+                done = len(reused) + scored
+                if done % 25 == 0 or done == len(files):
+                    print(f"[{done}/{len(files)}] analyzed")
+            if checkpoint_cb:
+                checkpoint_cb(list(analyzed))
 
     analyzed.sort(key=lambda item: item["remote_path"])
+    cleanup_originals(cache, preview_dir, cached_scores)
     return analyzed

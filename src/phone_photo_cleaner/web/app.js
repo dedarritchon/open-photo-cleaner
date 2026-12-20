@@ -1,107 +1,19 @@
-const groupsEl = document.getElementById("groups");
-const applyBtn = document.getElementById("apply");
-const confirmDialog = document.getElementById("confirm");
-const confirmCopy = document.getElementById("confirm-copy");
-const noticeEl = document.getElementById("notice");
-const progressEl = document.getElementById("progress");
-const progressFill = document.getElementById("progress-fill");
-const progressCopy = document.getElementById("progress-copy");
-const nextBatchBtn = document.getElementById("next-batch");
-const startScanBtn = document.getElementById("start-scan");
-const batchCopy = document.getElementById("batch-copy");
-const batchProgress = document.getElementById("batch-progress");
-const batchFill = document.getElementById("batch-fill");
-const batchProgressCopy = document.getElementById("batch-progress-copy");
-const deviceEl = document.getElementById("device");
-const deviceCopy = document.getElementById("device-copy");
-const deviceList = document.getElementById("device-list");
-let phoneConnected = true;
+import { h, render } from "preact";
+import { useEffect, useMemo, useState } from "preact/hooks";
+import htm from "htm";
+
+const html = htm.bind(h);
 
 function mb(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function setPhotosVisible(visible) {
-  document.body.classList.toggle("no-photos", !visible);
-}
-
-function render(plan) {
-  if (plan.device) renderDevice(plan.device);
-  const showPhotos = plan.show_photos !== false && phoneConnected;
-  setPhotosVisible(showPhotos);
-  if (!showPhotos) {
-    groupsEl.innerHTML = "";
-    noticeEl.hidden = true;
-    batchProgress.hidden = true;
-    progressEl.hidden = true;
-    applyBtn.disabled = true;
-    nextBatchBtn.disabled = true;
-    startScanBtn.disabled = true;
-    return;
-  }
-  document.getElementById("stat-photos").textContent = plan.remaining_count ?? plan.photo_count;
-  document.getElementById("stat-groups").textContent = plan.group_count;
-  document.getElementById("stat-selected").textContent = plan.selected_count;
-  document.getElementById("stat-deleted").textContent = plan.deleted_count ?? 0;
-  document.getElementById("bar-copy").textContent = plan.selected_count
-    ? `${plan.selected_count} photos selected, ${mb(plan.selected_bytes)}.`
-    : "No photos selected for deletion.";
-  const batchRunning = Boolean(plan.batch && plan.batch.running);
-  applyBtn.disabled = plan.selected_count === 0 || Boolean(plan.progress && plan.progress.running) || batchRunning;
-  const analyzed = plan.batch ? plan.batch.analyzed_count : plan.photo_count;
-  startScanBtn.hidden = analyzed > 0;
-  startScanBtn.disabled = !phoneConnected || batchRunning;
-  nextBatchBtn.disabled = batchRunning || !plan.next_batch_available || analyzed === 0;
-  const inventory = plan.batch ? plan.batch.inventory_count : plan.photo_count;
-  batchCopy.textContent = `Analyzed ${analyzed} of ${inventory} photos.`;
-  if (plan.batch) renderBatch(plan.batch);
-
-  if (plan.deleted_count) {
-    noticeEl.hidden = false;
-    noticeEl.textContent = `Showing the current batch only. ${plan.current_batch_count || 0} photos in this batch.`;
-  } else {
-    noticeEl.hidden = true;
-  }
-
-  if (!plan.groups.length) {
-    groupsEl.innerHTML = analyzed === 0
-      ? `<p class="empty">Connect a phone and start a scan to review photos.</p>`
-      : `<p class="empty">No remaining photos need a decision. Deleted pictures are hidden.</p>`;
-    return;
-  }
-
-  groupsEl.innerHTML = plan.groups.map((group) => {
-    const uncertain = groupNeedsReview(group);
-    const shots = group.members.map((member) => {
-      const klass = member.selected ? "remove" : member.action === "keep" ? "keep" : member.action;
-      const reasons = member.reasons.length ? member.reasons.join(", ") : "kept";
-      return `
-        <article class="shot ${klass}">
-          <img src="${member.thumb}" alt="${member.remote_path}" data-path="${member.remote_path}" data-preview="/preview?path=${encodeURIComponent(member.remote_path)}">
-          <div class="meta">
-            <span>${member.action}</span>
-            <span>score ${member.score}</span>
-          </div>
-          <p class="reasons">${reasons}${member.current_batch ? "" : " · previous batch"}</p>
-          <label class="toggle">
-            <input type="checkbox" data-path="${member.remote_path}" ${member.selected ? "checked" : ""}>
-            Delete this photo
-          </label>
-        </article>
-      `;
-    }).join("");
-    return `
-      <section class="group ${uncertain ? "uncertain" : ""}">
-        <h2>Group ${group.group_id} · ${group.size} photos</h2>
-        <div class="shots">${shots}</div>
-      </section>
-    `;
-  }).join("");
-}
-
 function groupNeedsReview(group) {
+  if (group.members.some((member) => member.action === "review" || member.reasons.includes("score_too_close"))) {
+    return true;
+  }
   const kept = group.members.filter((member) => member.action === "keep");
-  const dropped = group.members.filter((member) => member.action !== "keep");
+  const dropped = group.members.filter((member) => member.action === "delete");
   if (kept.some((member) => member.reasons.includes("eyes_closed"))) return true;
   if (!kept.length || !dropped.length) return false;
   const cutoff = Math.min(...kept.map((member) => member.score));
@@ -110,295 +22,405 @@ function groupNeedsReview(group) {
   return gap <= 5 || gap / Math.max(Math.abs(cutoff), 1) <= 0.05;
 }
 
-const lightbox = document.getElementById("lightbox");
-const lightboxImage = document.getElementById("lightbox-image");
-const lightboxCopy = document.getElementById("lightbox-copy");
-let lightboxItems = [];
-let lightboxIndex = 0;
-
-function openLightbox(path) {
-  const group = [...groupsEl.querySelectorAll(".group")].find((section) =>
-    section.querySelector(`img[data-path="${CSS.escape(path)}"]`)
-  );
-  if (!group) return;
-  lightboxItems = [...group.querySelectorAll("img[data-path]")].map((img) => ({
-    path: img.dataset.path,
-    preview: img.dataset.preview,
-    copy: img.closest(".shot").querySelector(".meta").textContent.trim(),
-  }));
-  lightboxIndex = Math.max(0, lightboxItems.findIndex((item) => item.path === path));
-  showLightboxItem();
-  lightbox.hidden = false;
-}
-
-function showLightboxItem() {
-  const item = lightboxItems[lightboxIndex];
-  if (!item) return;
-  lightboxImage.src = item.preview;
-  lightboxImage.alt = item.path;
-  lightboxCopy.textContent = `${lightboxIndex + 1} / ${lightboxItems.length} · ${item.copy}`;
-}
-
-function closeLightbox() {
-  lightbox.hidden = true;
-  lightboxImage.removeAttribute("src");
-}
-
-function moveLightbox(step) {
-  if (lightbox.hidden || !lightboxItems.length) return;
-  lightboxIndex = (lightboxIndex + step + lightboxItems.length) % lightboxItems.length;
-  showLightboxItem();
-}
-
-function renderProgress(progress) {
-  if (!progress.running && !progress.done) {
-    progressEl.hidden = true;
-    return;
-  }
-  progressEl.hidden = false;
-  const total = progress.total || 0;
-  const done = progress.done || 0;
-  const pct = total ? Math.round((done / total) * 100) : 0;
-  progressFill.style.width = `${pct}%`;
-  progressCopy.textContent = progress.running
-    ? `Deleting ${done} / ${total}`
-    : `Deleted ${progress.deleted.length} photos`;
-}
-
-function renderBatch(batch) {
-  if (!batch.running && batch.stage !== "done" && batch.stage !== "error" && batch.stage !== "paused") {
-    batchProgress.hidden = true;
-    return;
-  }
-  batchProgress.hidden = false;
-  const total = batch.total || 0;
-  const done = batch.done || 0;
-  const pct = total ? Math.round((done / total) * 100) : 0;
-  batchFill.style.width = `${pct}%`;
-  if (batch.stage === "error" || batch.stage === "paused") {
-    batchProgressCopy.textContent = batch.error || "Batch failed";
-    return;
-  }
+function reasonLabel(member) {
   const labels = {
-    starting: "Starting batch",
-    preparing: "Preparing batch",
-    pulling: "Pulling photos",
-    scoring: "Scoring photos",
-    grouping: "Grouping similar photos",
-    done: "Batch complete",
+    best_in_group: "Best shot in this group",
+    kept_for_group_size: "Kept because the group is large",
+    lower_quality_copy: "Weaker copy",
+    blurry: "Looks blurry",
+    eyes_closed: "Eyes look closed",
+    blurry_unique: "Only copy, but looks blurry",
+    last_remaining_in_group: "Last photo left in this group",
+    score_too_close: "Score is too close to the kept photos",
+    favorite: "Favorite on the phone",
   };
-  if (batch.stage === "grouping") {
-    batchProgressCopy.textContent = total
-      ? `Grouping similar photos ${done} / ${total}`
-      : "Grouping similar photos…";
-    return;
-  }
-  const current = batch.current ? ` · ${batch.current.split("/").pop()}` : "";
-  batchProgressCopy.textContent = `${labels[batch.stage] || "Processing"} ${done} / ${total}${current}`;
+  const text = member.reasons.map((reason) => labels[reason] || reason).join(" · ");
+  return member.current_batch ? text || "Kept" : `${text || "Kept"} · earlier batch`;
 }
 
-async function loadPlan() {
-  const response = await fetch("/api/plan");
-  const plan = await response.json();
-  render(plan);
-  if (plan.batch && plan.batch.running) pollBatch();
+const STEP_LABELS = {
+  preparing: "Prepare photos",
+  pulling: "Pull photos",
+  scoring: "Score photos",
+  grouping: "Group similar photos",
+};
+
+function stepPercent(step) {
+  if (!step || !step.total) return step && step.status === "done" ? 100 : 0;
+  return Math.max(0, Math.min(100, Math.round((step.done / step.total) * 100)));
 }
 
-async function pollBatch() {
-  const response = await fetch("/api/batch-progress");
-  const payload = await response.json();
-  renderBatch(payload);
-  if (payload.running) {
-    nextBatchBtn.disabled = true;
-    applyBtn.disabled = true;
-    setTimeout(pollBatch, 400);
-    return;
-  }
-  render(payload.plan);
-  if (payload.stage === "done") {
-    noticeEl.hidden = false;
-    noticeEl.textContent = `New batch ready to review. Older batch groups are hidden.`;
-  }
+function deviceLabel(device, serial) {
+  const current = ((device && device.devices) || []).find((item) => item.serial === serial) || {};
+  return current.display_name || current.model || serial || "phone";
 }
 
-async function pollProgress() {
-  const response = await fetch("/api/progress");
-  const payload = await response.json();
-  renderProgress(payload);
-  if (payload.running) {
-    applyBtn.disabled = true;
-    setTimeout(pollProgress, 250);
-    return;
+function App() {
+  const [plan, setPlan] = useState(null);
+  const [device, setDevice] = useState(null);
+  const [notice, setNotice] = useState("");
+  const [lightbox, setLightbox] = useState(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  const phoneConnected = Boolean(device && device.connected);
+  const showPhotos = Boolean(plan && plan.show_photos !== false && phoneConnected);
+  const batchRunning = Boolean(plan && plan.batch && plan.batch.running);
+  const analyzed = plan ? (plan.batch ? plan.batch.analyzed_count : plan.photo_count) : 0;
+
+  async function loadPlan() {
+    const response = await fetch("/api/plan");
+    const next = await response.json();
+    setPlan(next);
+    if (next.device) setDevice(next.device);
+    if (next.batch && next.batch.running) pollBatch();
+    if (next.progress && next.progress.running) pollProgress();
   }
-  render(payload.plan);
-  if (payload.errors && payload.errors.length) {
-    noticeEl.hidden = false;
-    noticeEl.textContent = `Deleted ${payload.deleted.length} photos. ${payload.errors.length} could not be deleted.`;
-  }
-}
 
-groupsEl.addEventListener("click", (event) => {
-  const image = event.target;
-  if (!(image instanceof HTMLImageElement) || !image.dataset.path) return;
-  openLightbox(image.dataset.path);
-});
-
-document.getElementById("lightbox-close").addEventListener("click", closeLightbox);
-document.getElementById("lightbox-prev").addEventListener("click", () => moveLightbox(-1));
-document.getElementById("lightbox-next").addEventListener("click", () => moveLightbox(1));
-lightbox.addEventListener("click", (event) => {
-  if (event.target === lightbox) closeLightbox();
-});
-
-document.addEventListener("keydown", (event) => {
-  if (lightbox.hidden) return;
-  if (event.key === "Escape") closeLightbox();
-  if (event.key === "ArrowLeft") moveLightbox(-1);
-  if (event.key === "ArrowRight") moveLightbox(1);
-});
-
-groupsEl.addEventListener("change", async (event) => {
-  const input = event.target;
-  if (!(input instanceof HTMLInputElement) || !input.dataset.path) return;
-  const response = await fetch("/api/select", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: input.dataset.path, selected: input.checked }),
-  });
-  render(await response.json());
-});
-
-applyBtn.addEventListener("click", () => {
-  confirmCopy.textContent = document.getElementById("bar-copy").textContent;
-  confirmDialog.showModal();
-});
-
-confirmDialog.addEventListener("close", async () => {
-  if (confirmDialog.returnValue !== "ok") return;
-  applyBtn.disabled = true;
-  progressEl.hidden = false;
-  progressFill.style.width = "0%";
-  progressCopy.textContent = "Starting deletion…";
-  const response = await fetch("/api/apply", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ confirm: true }),
-  });
-  const result = await response.json();
-  if (!response.ok) {
-    noticeEl.hidden = false;
-    noticeEl.textContent = result.error || "Delete failed";
-    applyBtn.disabled = false;
-    return;
-  }
-  pollProgress();
-});
-
-startScanBtn.addEventListener("click", async () => {
-  startScanBtn.disabled = true;
-  batchProgress.hidden = false;
-  batchProgressCopy.textContent = "Starting scan…";
-  const response = await fetch("/api/start", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ size: 1000 }),
-  });
-  const result = await response.json();
-  if (!response.ok) {
-    noticeEl.hidden = false;
-    noticeEl.textContent = result.error || "Could not start the scan";
-    startScanBtn.disabled = false;
-    return;
-  }
-  pollBatch();
-});
-
-nextBatchBtn.addEventListener("click", async () => {
-  nextBatchBtn.disabled = true;
-  batchProgress.hidden = false;
-  batchFill.style.width = "0%";
-  batchProgressCopy.textContent = "Starting next batch…";
-  const response = await fetch("/api/next-batch", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ size: 1000 }),
-  });
-  const result = await response.json();
-  if (!response.ok) {
-    noticeEl.hidden = false;
-    noticeEl.textContent = result.error || "Could not start the next batch";
-    nextBatchBtn.disabled = false;
-    return;
-  }
-  pollBatch();
-});
-
-function renderDevice(device) {
-  phoneConnected = Boolean(device && device.connected);
-  deviceEl.classList.toggle("offline", !phoneConnected);
-  const devices = (device && device.devices) || [];
-  if (phoneConnected) {
-    const current = devices.find((item) => item.serial === device.serial) || {};
-    const model = current.model || device.serial || "phone";
-    deviceCopy.textContent = device.paused
-      ? `Connected to ${model}. Resuming ${device.pending || "processing"}…`
-      : `Connected to ${model}.`;
-    deviceList.innerHTML = "";
-    return;
-  }
-  if (!devices.length) {
-    deviceCopy.textContent = "Phone disconnected. Plug it in, then choose the device to continue.";
-    deviceList.innerHTML = "";
-    return;
-  }
-  deviceCopy.textContent = device.paused
-    ? "Choose the device and connect it to resume processing."
-    : "Connect a phone to see its photo review.";
-  deviceList.innerHTML = devices.map((item) => {
-    const label = `${item.model || item.serial} · ${item.state}`;
-    const disabled = item.state !== "device" ? "disabled" : "";
-    return `<button type="button" data-serial="${item.serial}" ${disabled}>Connect ${label}</button>`;
-  }).join("");
-}
-
-async function pollDevice() {
-  try {
-    const response = await fetch("/api/device");
-    const device = await response.json();
-    const wasConnected = phoneConnected;
-    renderDevice(device);
-    if (wasConnected !== Boolean(device.connected)) {
-      loadPlan();
+  async function pollBatch() {
+    const response = await fetch("/api/batch-progress");
+    const payload = await response.json();
+    setPlan((current) => ({ ...(current || {}), batch: payload, ...(payload.plan || {}) }));
+    if (payload.running) {
+      setTimeout(pollBatch, 400);
+      return;
     }
-  } catch (error) {
-    phoneConnected = false;
-    deviceEl.classList.add("offline");
-    deviceCopy.textContent = "Could not check the phone connection.";
+    if (payload.plan) setPlan(payload.plan);
+    if (payload.stage === "done") setNotice("New batch ready to review. Older groups are hidden.");
   }
-  setTimeout(pollDevice, 1500);
+
+  async function pollProgress() {
+    const response = await fetch("/api/progress");
+    const payload = await response.json();
+    setPlan((current) => ({ ...(current || {}), progress: payload, ...(payload.plan || {}) }));
+    if (payload.running) {
+      setTimeout(pollProgress, 250);
+      return;
+    }
+    if (payload.plan) setPlan(payload.plan);
+    if (payload.errors && payload.errors.length) {
+      setNotice(`Moved ${payload.deleted.length} photos to Gallery trash. ${payload.errors.length} could not be moved.`);
+    }
+  }
+
+  async function pollDevice() {
+    try {
+      const response = await fetch("/api/device");
+      const next = await response.json();
+      setDevice((current) => {
+        if (Boolean(current && current.connected) !== Boolean(next.connected)) loadPlan();
+        return next;
+      });
+    } catch (error) {
+      setDevice({ connected: false, devices: [], error: "Could not check the phone connection." });
+    }
+    setTimeout(pollDevice, 1500);
+  }
+
+  useEffect(() => {
+    loadPlan();
+    pollDevice();
+  }, []);
+
+  useEffect(() => {
+    function onKey(event) {
+      if (!lightbox) return;
+      if (event.key === "Escape") setLightbox(null);
+      if (event.key === "ArrowLeft") moveLightbox(-1);
+      if (event.key === "ArrowRight") moveLightbox(1);
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
+  function openLightbox(group, path) {
+    const items = group.members.map((member) => ({
+      path: member.remote_path,
+      preview: `/preview?path=${encodeURIComponent(member.remote_path)}`,
+      copy: `${member.favorite ? "Favorite" : member.selected ? "Move" : "Keep"} · score ${member.score}`,
+      favorite: Boolean(member.favorite),
+    }));
+    setLightbox({
+      items,
+      index: Math.max(0, items.findIndex((item) => item.path === path)),
+    });
+  }
+
+  function moveLightbox(step) {
+    setLightbox((current) => {
+      if (!current) return current;
+      return {
+        ...current,
+        index: (current.index + step + current.items.length) % current.items.length,
+      };
+    });
+  }
+
+  async function togglePhoto(path, selected) {
+    const response = await fetch("/api/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, selected }),
+    });
+    setPlan(await response.json());
+  }
+
+  async function connectDevice(serial) {
+    const response = await fetch("/api/device/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serial }),
+    });
+    const next = await response.json();
+    if (!response.ok) {
+      setNotice(next.error || "Could not connect that device");
+      return;
+    }
+    setDevice(next);
+    await loadPlan();
+  }
+
+  async function startScan() {
+    const response = await fetch("/api/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ size: 1000 }),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      setNotice(result.error || "Could not start the scan");
+      return;
+    }
+    pollBatch();
+  }
+
+  async function loadNextBatch() {
+    const response = await fetch("/api/next-batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ size: 1000 }),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      setNotice(result.error || "Could not start the next batch");
+      return;
+    }
+    pollBatch();
+  }
+
+  async function applyDeletes() {
+    setConfirmOpen(false);
+    const response = await fetch("/api/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      setNotice(result.error || "Could not move the selected photos");
+      return;
+    }
+    pollProgress();
+  }
+
+  const deviceCopy = useMemo(() => {
+    if (!device) return "Checking phone connection…";
+    if (device.error && !device.devices?.length) return device.error;
+    if (phoneConnected) {
+      const current = (device.devices || []).find((item) => item.serial === device.serial) || {};
+      const model = deviceLabel(device, device.serial);
+      return device.paused
+        ? `Connected to ${model}. Resuming ${device.pending || "processing"}…`
+        : `Connected to ${model}.`;
+    }
+    if (!(device.devices || []).length) {
+      return device.paused
+        ? "Phone disconnected. Plug it in and connect it to continue from where it left off."
+        : "Phone disconnected. Plug it in, then choose the device to continue.";
+    }
+    return device.paused
+      ? "Choose the device and connect it to resume processing."
+      : "Connect a phone to see its photo review.";
+  }, [device, phoneConnected]);
+
+  const lightboxItem = lightbox ? lightbox.items[lightbox.index] : null;
+
+  return html`
+    <div class="app">
+      <header class="top">
+        <div>
+          <p class="brand">Phone photo cleaner</p>
+          <h1>Choose what stays on the phone</h1>
+          <p class="lede">Compare similar shots, keep the stronger ones, and move the rest to Gallery trash after you confirm.</p>
+        </div>
+        ${showPhotos && plan ? html`
+          <dl class="stats">
+            <div><dt>Remaining</dt><dd>${plan.remaining_count ?? plan.photo_count}</dd></div>
+            <div><dt>Groups</dt><dd>${plan.group_count}</dd></div>
+            <div><dt>Selected</dt><dd>${plan.selected_count}</dd></div>
+            <div><dt>Deleted</dt><dd>${plan.deleted_count ?? 0}</dd></div>
+          </dl>
+        ` : null}
+      </header>
+
+      <section class="panel ${phoneConnected ? "" : "offline"}">
+        <div>
+          <p>${deviceCopy}</p>
+          ${!phoneConnected && device && device.devices ? html`
+            <div class="device-list">
+              ${device.devices.map((item) => html`
+                <button
+                  type="button"
+                  disabled=${item.state !== "device"}
+                  onClick=${() => connectDevice(item.serial)}
+                >
+                  Connect ${item.display_name || item.model || item.serial}
+                </button>
+              `)}
+            </div>
+          ` : null}
+        </div>
+      </section>
+
+      ${showPhotos && plan ? html`
+        <section class="panel">
+          <div>
+            <p>Analyzed ${analyzed} of ${plan.batch ? plan.batch.inventory_count : plan.photo_count} photos.</p>
+            ${plan.batch && (plan.batch.running || ["done", "error", "paused"].includes(plan.batch.stage)) ? html`
+              <ol class="steps">
+                ${Object.entries(STEP_LABELS).map(([key, label]) => {
+                  const step = (plan.batch.steps && plan.batch.steps[key]) || { done: 0, total: 0, status: "pending" };
+                  const current = plan.batch.current && plan.batch.stage === key ? ` · ${plan.batch.current.split("/").pop()}` : "";
+                  return html`
+                    <li class="step ${step.status}">
+                      <div class="step-head">
+                        <span>${label}</span>
+                        <span>${step.total ? `${step.done} / ${step.total}` : step.status === "done" ? "Done" : "Waiting"}</span>
+                      </div>
+                      <div class="track"><span style=${{ width: `${stepPercent(step)}%` }}></span></div>
+                      ${current ? html`<p class="step-current">${current.slice(3)}</p>` : null}
+                    </li>
+                  `;
+                })}
+              </ol>
+              ${plan.batch.stage === "error" || plan.batch.stage === "paused" ? html`<p>${plan.batch.error || "Batch failed"}</p>` : null}
+            ` : null}
+          </div>
+          <div class="actions">
+            ${analyzed === 0 ? html`
+              <button type="button" disabled=${!phoneConnected || batchRunning} onClick=${startScan}>Start scan</button>
+            ` : null}
+            <button type="button" class="secondary" disabled=${batchRunning || !plan.next_batch_available || analyzed === 0} onClick=${loadNextBatch}>
+              Load next 1000
+            </button>
+          </div>
+        </section>
+      ` : null}
+
+      ${notice ? html`<p class="notice">${notice}</p>` : null}
+
+      ${showPhotos && plan ? html`
+        <main>
+          ${!plan.groups.length ? html`
+            <p class="empty">${analyzed === 0
+              ? "Connect a phone and start a scan to review photos."
+              : "No remaining photos need a decision. Deleted pictures are hidden."}</p>
+          ` : plan.groups.map((group) => {
+            const uncertain = groupNeedsReview(group);
+            return html`
+              <section class="group ${uncertain ? "uncertain" : ""}" key=${group.group_id}>
+                <div class="group-head">
+                  <h2>${group.size} similar photos</h2>
+                  ${uncertain ? html`<span class="look-closer">Look closer</span>` : null}
+                </div>
+                <div class="shots">
+                  ${group.members.map((member) => {
+                    const klass = member.favorite ? "favorite" : member.selected ? "remove" : member.action === "review" ? "review" : "keep";
+                    return html`
+                      <article class="shot ${klass}" key=${member.remote_path}>
+                        <div class="shot-photo">
+                          <img
+                            src=${member.thumb}
+                            alt=""
+                            onClick=${() => openLightbox(group, member.remote_path)}
+                          />
+                          ${member.favorite ? html`<span class="heart" aria-label="Favorite">♥</span>` : null}
+                        </div>
+                        <div class="meta">
+                          <span class="badge ${klass}">${member.favorite ? "Favorite" : member.selected ? "Move" : member.action === "review" ? "Review" : "Keep"}</span>
+                          <span>Score ${member.score}</span>
+                        </div>
+                        <p class="reasons">${reasonLabel(member)}</p>
+                        <label class="toggle">
+                          <input
+                            type="checkbox"
+                            checked=${member.selected}
+                            disabled=${member.favorite}
+                            onChange=${(event) => togglePhoto(member.remote_path, event.target.checked)}
+                          />
+                          ${member.favorite ? "Kept as favorite" : "Move to trash"}
+                        </label>
+                      </article>
+                    `;
+                  })}
+                </div>
+              </section>
+            `;
+          })}
+        </main>
+      ` : null}
+    </div>
+
+    ${showPhotos && plan ? html`
+      <footer class="dock">
+        <div>
+          <p>${plan.selected_count
+            ? `${plan.selected_count} ${plan.selected_count === 1 ? "photo" : "photos"} selected, ${mb(plan.selected_bytes)}.`
+            : "No photos selected."}</p>
+          ${plan.progress && (plan.progress.running || plan.progress.done) ? html`
+            <div class="progress">
+              <div class="track"><span style=${{ width: `${plan.progress.total ? Math.round((plan.progress.done / plan.progress.total) * 100) : 0}%` }}></span></div>
+              <p>${plan.progress.running ? `Moving ${plan.progress.done} / ${plan.progress.total}` : `Moved ${plan.progress.deleted.length} photos`}</p>
+            </div>
+          ` : null}
+        </div>
+        <button
+          type="button"
+          class="danger"
+          disabled=${plan.selected_count === 0 || Boolean(plan.progress && plan.progress.running) || batchRunning}
+          onClick=${() => setConfirmOpen(true)}
+        >
+          Move selected to trash
+        </button>
+      </footer>
+    ` : null}
+
+    ${lightboxItem ? html`
+      <div class="lightbox" onClick=${(event) => { if (event.target === event.currentTarget) setLightbox(null); }}>
+        <button type="button" class="secondary close" onClick=${() => setLightbox(null)}>Close</button>
+        <button type="button" class="nav" aria-label="Previous photo" onClick=${() => moveLightbox(-1)}>‹</button>
+        <div class="lightbox-photo">
+          <img src=${lightboxItem.preview} alt="" />
+          ${lightboxItem.favorite ? html`<span class="heart" aria-label="Favorite">♥</span>` : null}
+        </div>
+        <button type="button" class="nav" aria-label="Next photo" onClick=${() => moveLightbox(1)}>›</button>
+        <p>${lightbox.index + 1} / ${lightbox.items.length} · ${lightboxItem.copy}</p>
+      </div>
+    ` : null}
+
+    ${confirmOpen && plan ? html`
+      <div class="confirm-overlay" onClick=${(event) => { if (event.target === event.currentTarget) setConfirmOpen(false); }}>
+        <dialog open>
+          <h2>Move these photos to Gallery trash?</h2>
+          <p>${plan.selected_count} ${plan.selected_count === 1 ? "photo" : "photos"} selected, ${mb(plan.selected_bytes)}.</p>
+          <p>They go to the phone Gallery trash, where they can be restored for about 30 days.</p>
+          <div class="dialog-actions">
+            <button type="button" class="secondary" onClick=${() => setConfirmOpen(false)}>Cancel</button>
+            <button type="button" class="danger" onClick=${applyDeletes}>Move to trash</button>
+          </div>
+        </dialog>
+      </div>
+    ` : null}
+  `;
 }
 
-deviceList.addEventListener("click", async (event) => {
-  const button = event.target;
-  if (!(button instanceof HTMLButtonElement) || !button.dataset.serial) return;
-  button.disabled = true;
-  const response = await fetch("/api/device/connect", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ serial: button.dataset.serial }),
-  });
-  const device = await response.json();
-  if (!response.ok) {
-    deviceCopy.textContent = device.error || "Could not connect that device";
-    button.disabled = false;
-    return;
-  }
-  renderDevice(device);
-  const plan = await fetch("/api/plan").then((item) => item.json());
-  render(plan);
-  if (plan.batch && plan.batch.running) pollBatch();
-  if (plan.progress && plan.progress.running) pollProgress();
-});
-
-loadPlan();
-pollDevice();
+render(html`<${App} />`, document.getElementById("app"));

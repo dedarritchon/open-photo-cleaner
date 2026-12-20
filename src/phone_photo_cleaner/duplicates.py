@@ -14,6 +14,9 @@ from PIL import Image
 
 FILENAME_TS = re.compile(r"(20\d{6})_(\d{6})")
 BURST_WINDOW_SECONDS = 180
+SHORT_BURST_SECONDS = 8
+BURST_HIST_MIN = 0.80
+BURST_CENTER_MAX = 32
 CROP_HASH_MAX_DISTANCE = 1.5
 LAYOUT_SIZE = 48
 TIGHT_FRAME_CORR = 0.72
@@ -103,14 +106,18 @@ def _center_crop(image: np.ndarray, frac: float) -> np.ndarray:
     return image[top : top + crop_h, left : left + crop_w]
 
 
-def framing_signature(path: Path) -> dict | None:
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if image is None:
-        return None
+def framing_signature_bgr(image: np.ndarray) -> dict:
     return {
         "full": _gray_layout(image),
         "crops": {frac: _gray_layout(_center_crop(image, frac)) for frac in ZOOM_FRACS},
     }
+
+
+def framing_signature(path: Path) -> dict | None:
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        return None
+    return framing_signature_bgr(image)
 
 
 def framing_sidecar(preview_path: Path) -> Path:
@@ -135,19 +142,36 @@ def load_framing_signature(path: Path) -> dict | None:
         }
 
 
+def histogram_from_bgr(image: np.ndarray) -> np.ndarray:
+    hist = cv2.calcHist([image], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
+    cv2.normalize(hist, hist)
+    return hist
+
+
+def serialize_histogram(hist: np.ndarray) -> list[float]:
+    return hist.reshape(-1).astype(float).tolist()
+
+
+def deserialize_histogram(values: list[float]) -> np.ndarray:
+    return np.array(values, dtype=np.float32).reshape(8, 8, 8)
+
+
 def color_histogram(path: Path) -> np.ndarray | None:
     image = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if image is None:
         return None
-    hist = cv2.calcHist([image], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
-    cv2.normalize(hist, hist)
-    return hist
+    return histogram_from_bgr(image)
 
 
 def ensure_histogram(item: dict) -> np.ndarray | None:
     cached = item.get("_hist")
     if cached is not None:
         return cached
+    stored = item.get("hist")
+    if stored is not None:
+        hist = deserialize_histogram(stored)
+        item["_hist"] = hist
+        return hist
     source = _image_source(item)
     if source is None:
         return None
@@ -157,10 +181,7 @@ def ensure_histogram(item: dict) -> np.ndarray | None:
     return hist
 
 
-def center_phash(path: Path) -> str | None:
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if image is None:
-        return None
+def center_phash_bgr(image: np.ndarray) -> str | None:
     height, width = image.shape[:2]
     crop = image[int(height * 0.22) : int(height * 0.88), int(width * 0.18) : int(width * 0.82)]
     if crop.size == 0:
@@ -169,10 +190,21 @@ def center_phash(path: Path) -> str | None:
     return perceptual_hash_image(Image.fromarray(rgb))
 
 
+def center_phash(path: Path) -> str | None:
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        return None
+    return center_phash_bgr(image)
+
+
 def ensure_center_phash(item: dict) -> str | None:
     cached = item.get("_center")
     if cached is not None:
         return cached
+    stored = item.get("center")
+    if stored:
+        item["_center"] = stored
+        return stored
     source = _image_source(item)
     if source is None:
         return None
@@ -180,6 +212,46 @@ def ensure_center_phash(item: dict) -> str | None:
     if value is not None:
         item["_center"] = value
     return value
+
+
+class BKTree:
+    """Hamming-distance index so near-duplicate lookup is not all-pairs."""
+
+    def __init__(self) -> None:
+        self.root: dict | None = None
+
+    def add(self, phash: str, index: int) -> None:
+        if self.root is None:
+            self.root = {"phash": phash, "indexes": [index], "children": {}}
+            return
+        node = self.root
+        while True:
+            distance = hamming(phash, node["phash"])
+            if distance == 0:
+                node["indexes"].append(index)
+                return
+            child = node["children"].get(distance)
+            if child is None:
+                node["children"][distance] = {"phash": phash, "indexes": [index], "children": {}}
+                return
+            node = child
+
+    def query(self, phash: str, max_distance: int) -> list[int]:
+        if self.root is None:
+            return []
+        found: list[int] = []
+        stack = [self.root]
+        while stack:
+            node = stack.pop()
+            distance = hamming(phash, node["phash"])
+            if distance <= max_distance:
+                found.extend(node["indexes"])
+            low = distance - max_distance
+            high = distance + max_distance
+            for edge, child in node["children"].items():
+                if low <= edge <= high:
+                    stack.append(child)
+        return found
 
 
 def same_scene(
@@ -199,6 +271,27 @@ def same_scene(
     if left_center and right_center and hamming(left_center, right_center) > CENTER_PHASH_MAX:
         return False
     return True
+
+
+def same_burst_items(left: dict, right: dict) -> bool:
+    """Keep a short burst together when blur or moving foreground leaves change the frame."""
+    left_time = capture_time(left)
+    right_time = capture_time(right)
+    if left_time is None or right_time is None:
+        return False
+    if abs((left_time - right_time).total_seconds()) > SHORT_BURST_SECONDS:
+        return False
+    left_hist = ensure_histogram(left)
+    right_hist = ensure_histogram(right)
+    if left_hist is None or right_hist is None:
+        return False
+    if float(cv2.compareHist(left_hist, right_hist, cv2.HISTCMP_CORREL)) < BURST_HIST_MIN:
+        return False
+    left_center = ensure_center_phash(left)
+    right_center = ensure_center_phash(right)
+    if not left_center or not right_center:
+        return False
+    return hamming(left_center, right_center) <= BURST_CENTER_MAX
 
 
 def same_scene_items(left: dict, right: dict, check_center: bool = True) -> bool:
@@ -226,6 +319,7 @@ def split_group_by_scene(group: list[dict]) -> list[list[dict]]:
                     other,
                     check_center=hamming(item["phash"], other["phash"]) > 8,
                 )
+                or same_burst_items(item, other)
                 for other in cluster
             ):
                 cluster.append(item)
@@ -318,7 +412,11 @@ def split_group_by_framing(group: list[dict], signatures: dict[str, dict | None]
         placed = False
         signature = signatures.get(item_key(item))
         for cluster in clusters:
-            if all(same_framing(signature, signatures.get(item_key(other))) for other in cluster):
+            if all(
+                same_framing(signature, signatures.get(item_key(other)))
+                or same_burst_items(item, other)
+                for other in cluster
+            ):
                 cluster.append(item)
                 placed = True
                 break
@@ -368,14 +466,14 @@ def group_duplicates(
     times = [capture_time(item) for item in items]
     report(0, max(len(items), 1))
 
-    # Global near-duplicate pass. Hamming distance is cheap even for a few thousand photos.
-    for i in range(len(items)):
-        for j in range(i + 1, len(items)):
+    tree = BKTree()
+    for i, item in enumerate(items):
+        for j in tree.query(item["phash"], max_distance):
             if find(i) == find(j):
                 continue
-            if hamming(items[i]["phash"], items[j]["phash"]) <= max_distance:
-                if same_scene_items(items[i], items[j], check_center=False):
-                    union(i, j)
+            if same_scene_items(items[i], items[j], check_center=False):
+                union(i, j)
+        tree.add(item["phash"], i)
         if i % 100 == 0:
             report(i, len(items))
 
@@ -416,7 +514,7 @@ def group_duplicates(
             right_sig = signature_for(j)
             if left_sig is not None and right_sig is not None:
                 close_copy = hamming(items[i]["phash"], items[j]["phash"]) <= 8
-                if same_scene_items(items[i], items[j], check_center=not close_copy):
+                if same_scene_items(items[i], items[j], check_center=not close_copy) or same_burst_items(items[i], items[j]):
                     union(i, j)
                 continue
             left = ensure_crop_hash(items[i])

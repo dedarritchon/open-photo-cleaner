@@ -131,6 +131,39 @@ def test_burst_groups_when_framing_matches_without_a_crop_hash(tmp_path: Path):
     assert all("chash" not in item for item in items)
 
 
+def test_short_burst_groups_blurry_and_shifted_frames(tmp_path: Path):
+    sharp = tmp_path / "sharp.jpg"
+    blurry = tmp_path / "blurry.jpg"
+    image = np.zeros((320, 240, 3), dtype=np.uint8)
+    image[:] = (30, 90, 30)
+    cv2.circle(image, (120, 190), 46, (40, 140, 190), -1)
+    cv2.rectangle(image, (0, 0), (50, 320), (20, 140, 20), -1)
+    cv2.rectangle(image, (190, 0), (240, 320), (20, 140, 20), -1)
+    cv2.imwrite(str(sharp), image)
+    shifted = image.copy()
+    shifted[:, 8:] = image[:, :-8]
+    cv2.imwrite(str(blurry), cv2.GaussianBlur(shifted, (21, 21), 0))
+    items = [
+        {
+            "id": "sharp",
+            "sha256": "sharp",
+            "phash": "aaaaaaaaaaaaaaaa",
+            "local_path": str(sharp),
+            "remote_path": "/sdcard/DCIM/Camera/IMG_20260227_142407.jpg",
+        },
+        {
+            "id": "blurry",
+            "sha256": "blurry",
+            "phash": "bbbbbbbbbbbbbbbb",
+            "local_path": str(blurry),
+            "remote_path": "/sdcard/DCIM/Camera/IMG_20260227_142409.jpg",
+        },
+    ]
+    groups = group_duplicates(items, max_distance=8)
+    grouped_ids = [sorted(item["id"] for item in group) for group in groups]
+    assert ["blurry", "sharp"] in grouped_ids
+
+
 def test_same_beach_background_does_not_group_different_subjects(tmp_path: Path):
     man = tmp_path / "man.jpg"
     woman = tmp_path / "woman.jpg"
@@ -196,7 +229,7 @@ def test_large_group_keeps_more_than_one_photo():
                     "path": f"burst_{index}.jpg",
                     "width": 100,
                     "height": 100,
-                    "sharpness": 100 + index,
+                    "sharpness": 40 + index * 20,
                     "face_count": 0,
                     "eyes_open_ratio": 1.0,
                     "face_sharpness": 0.0,
@@ -210,6 +243,37 @@ def test_large_group_keeps_more_than_one_photo():
     kept = [member for member in plan["groups"][0]["members"] if member["action"] == "keep"]
     assert len(kept) == keeper_quota(10)
     assert plan["delete_count"] == 10 - keeper_quota(10)
+
+
+def test_close_scores_are_not_marked_for_deletion():
+    photos = []
+    for index, sharpness in enumerate((120, 118, 80)):
+        photos.append(
+            {
+                "remote_path": f"/sdcard/DCIM/Camera/close_{index}.jpg",
+                "local_path": "",
+                "size": 1000,
+                "sha256": f"sha-{index}",
+                "phash": "aaaaaaaaaaaaaaaa",
+                "quality": {
+                    "path": f"close_{index}.jpg",
+                    "width": 100,
+                    "height": 100,
+                    "sharpness": sharpness,
+                    "face_count": 0,
+                    "eyes_open_ratio": 1.0,
+                    "face_sharpness": 0.0,
+                    "blurry": False,
+                    "faces": [],
+                },
+            }
+        )
+    plan = build_plan(photos, max_distance=8)
+    actions = {member["remote_path"]: member["action"] for member in plan["groups"][0]["members"]}
+    assert actions["/sdcard/DCIM/Camera/close_0.jpg"] == "keep"
+    assert actions["/sdcard/DCIM/Camera/close_1.jpg"] == "review"
+    assert actions["/sdcard/DCIM/Camera/close_2.jpg"] == "delete"
+    assert plan["delete_count"] == 1
 
 
 def _photo(name: str, sha: str, phash: str, sharpness: float = 120) -> dict:

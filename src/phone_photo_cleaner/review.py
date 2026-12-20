@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,7 +13,15 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
-from phone_photo_cleaner.adb import AdbError, delete_file, device_snapshot, require_device
+from phone_photo_cleaner.adb import (
+    AdbError,
+    device_snapshot,
+    list_favorite_paths,
+    mark_favorites,
+    phone_paths,
+    require_device,
+    trash_files,
+)
 from phone_photo_cleaner.pipeline import analyze_files
 from phone_photo_cleaner.report import build_incremental_plan, write_json, write_markdown
 
@@ -28,6 +37,8 @@ class ReviewState:
         self.analysis_path = data_dir / "analysis.json"
         self.inventory_path = data_dir / "inventory.json"
         self.deleted_path = data_dir / "deleted.json"
+        self.selected_path = data_dir / "selected.json"
+        self.job_path = data_dir / "job.json"
         self.batch_path = data_dir / "current_batch.json"
         self.cache_dir = data_dir / "cache"
         self.preview_dir = data_dir / "previews"
@@ -42,8 +53,13 @@ class ReviewState:
         self.deleted = set(self._load_deleted())
         self.pending_batch: list[dict] | None = None
         self.pending_delete: list[str] | None = None
+        self.pending_inventory = False
+        self.pending_size = 1000
+        self._favorites: set[str] = set()
+        self._favorites_at = 0.0
+        self._favorites_loaded = False
         self.current_batch = self._load_current_batch()
-        self.selected = self._default_selected()
+        self.selected = self._load_selected()
         self.lock = threading.Lock()
         self.progress = {
             "running": False,
@@ -62,6 +78,16 @@ class ReviewState:
             "analyzed_count": len(self.photos),
             "inventory_count": self._inventory_count(),
             "error": "",
+            "steps": self._empty_steps(),
+        }
+        self._restore_job()
+
+    def _empty_steps(self) -> dict:
+        return {
+            "preparing": {"done": 0, "total": 0, "status": "pending"},
+            "pulling": {"done": 0, "total": 0, "status": "pending"},
+            "scoring": {"done": 0, "total": 0, "status": "pending"},
+            "grouping": {"done": 0, "total": 0, "status": "pending"},
         }
 
     def _load_json(self, path: Path, fallback: dict) -> dict:
@@ -90,13 +116,20 @@ class ReviewState:
         present = bool(snapshot["connected"])
         if not present:
             self.device_linked = False
-        paused = bool(self.pending_batch or self.pending_delete)
+        paused = bool(self.pending_batch or self.pending_delete or self.pending_inventory)
+        pending = ""
+        if self.pending_delete:
+            pending = "delete"
+        elif self.pending_batch:
+            pending = "batch"
+        elif self.pending_inventory:
+            pending = "inventory"
         return {
             **snapshot,
             "connected": self.device_linked and present,
             "present": present,
             "paused": paused,
-            "pending": "batch" if self.pending_batch else "delete" if self.pending_delete else "",
+            "pending": pending,
         }
 
     def connect_device(self, serial: str) -> dict:
@@ -117,6 +150,11 @@ class ReviewState:
             targets = list(self.pending_delete)
             self.pending_delete = None
             self.start_apply(targets)
+            return
+        if self.pending_inventory:
+            size = self.pending_size
+            self.pending_inventory = False
+            self.start_session(size)
             return
         if self.pending_batch:
             files = list(self.pending_batch)
@@ -154,7 +192,22 @@ class ReviewState:
         return inventory
 
     def start_session(self, size: int = 1000) -> dict:
-        self.ensure_inventory()
+        self.pending_size = size
+        try:
+            self.ensure_inventory()
+        except AdbError:
+            if not device_snapshot(self.serial)["connected"]:
+                self.pending_inventory = True
+                self._save_job(
+                    {
+                        "kind": "inventory",
+                        "status": "paused",
+                        "serial": self.serial,
+                        "size": size,
+                    }
+                )
+            raise
+        self.pending_inventory = False
         return self.start_next_batch(size)
 
     def _load_current_batch(self) -> set[str]:
@@ -189,6 +242,51 @@ class ReviewState:
             if item["remote_path"] not in self.deleted and item["remote_path"] in self.current_batch
         }
 
+    def _load_selected(self) -> set[str]:
+        if self.selected_path.exists():
+            try:
+                payload = json.loads(self.selected_path.read_text(encoding="utf-8"))
+                paths = payload.get("selected", [])
+                return {path for path in paths if path in self.photos and path not in self.deleted}
+            except json.JSONDecodeError:
+                pass
+        return self._default_selected()
+
+    def _save_selected(self) -> None:
+        self.selected_path.write_text(
+            json.dumps({"selected": sorted(self.selected)}, indent=2),
+            encoding="utf-8",
+        )
+
+    def _save_job(self, payload: dict) -> None:
+        self.job_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def _clear_job(self) -> None:
+        if self.job_path.exists():
+            self.job_path.unlink()
+
+    def _restore_job(self) -> None:
+        if not self.job_path.exists():
+            return
+        try:
+            job = json.loads(self.job_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return
+        if job.get("serial") and not self.serial:
+            self.serial = str(job["serial"])
+        kind = job.get("kind")
+        if kind == "delete":
+            targets = [path for path in job.get("targets", []) if path not in self.deleted]
+            self.pending_delete = targets or None
+        elif kind == "batch":
+            self.pending_batch = list(job.get("files") or []) or None
+        elif kind == "inventory":
+            self.pending_inventory = True
+            self.pending_size = int(job.get("size") or 1000)
+        if self.pending_delete or self.pending_batch or self.pending_inventory:
+            self.batch["stage"] = "paused"
+            self.batch["error"] = "Phone disconnected. Reconnect to continue this job."
+
     def _load_deleted(self) -> list[str]:
         if not self.deleted_path.exists():
             return []
@@ -206,6 +304,27 @@ class ReviewState:
 
     def remaining_photos(self) -> dict[str, dict]:
         return {path: photo for path, photo in self.photos.items() if path not in self.deleted}
+
+    def favorite_paths(self) -> set[str]:
+        if not self.serial or not self.device_linked:
+            return self._favorites
+        if self._favorites_loaded and time.time() - self._favorites_at < 15:
+            return self._favorites
+        try:
+            self._favorites = list_favorite_paths(self.serial)
+            self._favorites_at = time.time()
+            self._favorites_loaded = True
+        except AdbError:
+            return self._favorites
+        protected = {path for path in self.selected if phone_paths(path) & self._favorites}
+        if protected:
+            self.selected -= protected
+            self._save_selected()
+        return self._favorites
+
+    def is_favorite(self, remote_path: str, favorites: set[str] | None = None) -> bool:
+        known = self.favorite_paths() if favorites is None else favorites
+        return bool(phone_paths(remote_path) & known)
 
     def photos_visible(self) -> bool:
         status = self.device_status()
@@ -234,6 +353,7 @@ class ReviewState:
             }
         groups = []
         remaining = self.remaining_photos()
+        favorites = self.favorite_paths()
         visible_selected = set()
         for group in self.plan["groups"]:
             members = []
@@ -245,12 +365,21 @@ class ReviewState:
                 if remote in self.current_batch:
                     in_current_batch = True
                 photo = remaining[remote]
-                selected = remote in self.selected
+                favorite = self.is_favorite(remote, favorites)
+                selected = remote in self.selected and not favorite
                 if selected:
                     visible_selected.add(remote)
+                reasons = list(member.get("reasons") or [])
+                action = member["action"]
+                if favorite:
+                    action = "keep"
+                    reasons = ["favorite"]
                 members.append(
                     {
                         **member,
+                        "action": action,
+                        "reasons": reasons,
+                        "favorite": favorite,
                         "selected": selected,
                         "thumb": f"/thumb?path={remote}",
                         "local_path": photo.get("local_path") or member.get("local_path", ""),
@@ -291,10 +420,15 @@ class ReviewState:
     def set_selected(self, remote_path: str, selected: bool) -> None:
         if remote_path not in self.photos or remote_path in self.deleted:
             raise KeyError(remote_path)
+        if selected and self.is_favorite(remote_path):
+            self.selected.discard(remote_path)
+            self._save_selected()
+            return
         if selected:
             self.selected.add(remote_path)
         else:
             self.selected.discard(remote_path)
+        self._save_selected()
 
     def preview_file(self, remote_path: str) -> Path:
         photo = self.photos[remote_path]
@@ -312,7 +446,7 @@ class ReviewState:
         if not source.exists():
             source = Path(photo["local_path"])
         thumb = self.thumbs_dir / (source.stem + ".jpg")
-        if thumb.exists() and thumb.stat().st_mtime >= source.stat().st_mtime:
+        if thumb.exists() and (not source.exists() or thumb.stat().st_mtime >= source.stat().st_mtime):
             return thumb
         with Image.open(source) as image:
             image = image.convert("RGB")
@@ -326,7 +460,19 @@ class ReviewState:
                 return dict(self.progress)
             if not self.device_status()["connected"]:
                 raise AdbError("phone is disconnected")
-            targets = sorted(targets or [path for path in self.selected if path not in self.deleted])
+            targets = sorted(
+                path
+                for path in (targets or [path for path in self.selected if path not in self.deleted])
+                if not self.is_favorite(path)
+            )
+            self._save_job(
+                {
+                    "kind": "delete",
+                    "status": "running",
+                    "serial": self.serial,
+                    "targets": targets,
+                }
+            )
             self.progress = {
                 "running": True,
                 "done": 0,
@@ -344,30 +490,48 @@ class ReviewState:
             serial = require_device(self.serial)
         except AdbError as exc:
             with self.lock:
+                self.pending_delete = list(targets)
+                self._save_job(
+                    {
+                        "kind": "delete",
+                        "status": "paused",
+                        "serial": self.serial,
+                        "targets": targets,
+                    }
+                )
                 self.progress["running"] = False
                 self.progress["errors"] = [{"path": "", "error": str(exc)}]
             return
 
         deleted: list[str] = []
         errors: list[dict] = []
-        for index, remote_path in enumerate(targets, start=1):
+        chunk_size = 24
+        for start in range(0, len(targets), chunk_size):
+            chunk = targets[start : start + chunk_size]
             if not device_snapshot(serial)["connected"]:
                 with self.lock:
                     self.deleted.update(deleted)
                     for path in deleted:
                         self.selected.discard(path)
                     self._save_deleted()
-                    self.pending_delete = targets[index - 1 :]
+                    self.pending_delete = targets[start:]
+                    self._save_job(
+                        {
+                            "kind": "delete",
+                            "status": "paused",
+                            "serial": serial,
+                            "targets": targets[start:],
+                        }
+                    )
                     self.progress["running"] = False
                     self.progress["current"] = ""
                     self.progress["deleted"] = list(deleted)
-                    self.progress["errors"] = [{"path": remote_path, "error": "phone disconnected"}]
+                    self.progress["errors"] = [{"path": chunk[0], "error": "phone disconnected"}]
                 return
             with self.lock:
-                self.progress["current"] = remote_path
+                self.progress["current"] = chunk[0]
             try:
-                delete_file(serial, remote_path)
-                deleted.append(remote_path)
+                chunk_deleted, chunk_errors = trash_files(serial, chunk)
             except AdbError as exc:
                 if not device_snapshot(serial)["connected"]:
                     with self.lock:
@@ -375,15 +539,38 @@ class ReviewState:
                         for path in deleted:
                             self.selected.discard(path)
                         self._save_deleted()
-                        self.pending_delete = targets[index - 1 :]
+                        self.pending_delete = targets[start:]
+                        self._save_job(
+                            {
+                                "kind": "delete",
+                                "status": "paused",
+                                "serial": serial,
+                                "targets": targets[start:],
+                            }
+                        )
                         self.progress["running"] = False
                         self.progress["current"] = ""
                         self.progress["deleted"] = list(deleted)
-                        self.progress["errors"] = [{"path": remote_path, "error": "phone disconnected"}]
+                        self.progress["errors"] = [{"path": chunk[0], "error": "phone disconnected"}]
                     return
-                errors.append({"path": remote_path, "error": str(exc)})
+                chunk_deleted, chunk_errors = [], [{"path": path, "error": str(exc)} for path in chunk]
+            deleted.extend(chunk_deleted)
+            errors.extend(chunk_errors)
             with self.lock:
-                self.progress["done"] = index
+                self.deleted.update(chunk_deleted)
+                for path in chunk_deleted:
+                    self.selected.discard(path)
+                self._save_deleted()
+                self._save_selected()
+                self._save_job(
+                    {
+                        "kind": "delete",
+                        "status": "running",
+                        "serial": serial,
+                        "targets": targets[start + len(chunk) :],
+                    }
+                )
+                self.progress["done"] = min(start + len(chunk), len(targets))
                 self.progress["deleted"] = list(deleted)
                 self.progress["errors"] = list(errors)
 
@@ -392,6 +579,8 @@ class ReviewState:
             for path in deleted:
                 self.selected.discard(path)
             self._save_deleted()
+            self._save_selected()
+            self._clear_job()
             self.progress["running"] = False
             self.progress["current"] = ""
 
@@ -401,6 +590,7 @@ class ReviewState:
         self.photos = {item["remote_path"]: item for item in self.analysis["photos"]}
         self.current_batch = self._load_current_batch()
         self.selected = self._default_selected()
+        self._save_selected()
         self.batch["analyzed_count"] = len(self.photos)
         self.batch["inventory_count"] = self._inventory_count()
 
@@ -418,6 +608,14 @@ class ReviewState:
             else:
                 take = files
                 inventory = {"count": self._inventory_count()}
+            self._save_job(
+                {
+                    "kind": "batch",
+                    "status": "running",
+                    "serial": self.serial,
+                    "files": take,
+                }
+            )
             self.batch = {
                 "running": True,
                 "stage": "starting",
@@ -427,6 +625,7 @@ class ReviewState:
                 "analyzed_count": len(self.photos),
                 "inventory_count": int(inventory.get("count", 0)),
                 "error": "",
+                "steps": self._empty_steps(),
             }
         thread = threading.Thread(target=self._run_batch, args=(take,), daemon=True)
         thread.start()
@@ -439,10 +638,33 @@ class ReviewState:
                 self.batch["done"] = done
                 self.batch["total"] = total
                 self.batch["current"] = current
+                steps = self.batch.setdefault("steps", self._empty_steps())
+                if stage in steps:
+                    steps[stage] = {
+                        "done": done,
+                        "total": total,
+                        "status": "done" if total and done >= total else "active",
+                    }
+                if stage == "preparing" and total and done >= total:
+                    steps["preparing"]["status"] = "done"
+                if stage == "grouping":
+                    for earlier in ("preparing", "pulling", "scoring"):
+                        earlier_total = steps[earlier]["total"] or 1
+                        steps[earlier] = {"done": earlier_total, "total": earlier_total, "status": "done"}
 
         try:
             serial = require_device(self.serial)
             existing = list(self.analysis["photos"])
+
+            def checkpoint(fresh_so_far: list[dict]) -> None:
+                merged_now = {item["remote_path"]: item for item in existing}
+                for item in fresh_so_far:
+                    merged_now[item["remote_path"]] = item
+                photos_now = sorted(merged_now.values(), key=lambda item: item["remote_path"])
+                write_json(self.analysis_path, {"serial": serial, "photos": photos_now})
+                self.analysis = {"serial": serial, "photos": photos_now}
+                self.photos = {item["remote_path"]: item for item in photos_now}
+
             fresh = analyze_files(
                 serial,
                 files,
@@ -450,11 +672,15 @@ class ReviewState:
                 preview_dir=self.preview_dir,
                 analysis_path=self.analysis_path,
                 progress_cb=on_progress,
+                thumbs_dir=self.thumbs_dir,
+                checkpoint_cb=checkpoint,
             )
             merged = {item["remote_path"]: item for item in existing}
             for item in fresh:
                 merged[item["remote_path"]] = item
             photos = sorted(merged.values(), key=lambda item: item["remote_path"])
+            mark_favorites(photos, list_favorite_paths(serial))
+            mark_favorites(fresh, list_favorite_paths(serial))
             on_progress("grouping", 0, len(fresh))
 
             def on_group(done: int, total: int) -> None:
@@ -467,17 +693,29 @@ class ReviewState:
             self._save_current_batch([item["path"] for item in files])
             with self.lock:
                 self.reload_from_disk()
+                self._clear_job()
                 self.batch["running"] = False
                 self.batch["stage"] = "done"
                 self.batch["done"] = len(files)
                 self.batch["total"] = len(files)
                 self.batch["current"] = ""
+                for step in self.batch.get("steps", {}).values():
+                    total = step.get("total") or 1
+                    step.update({"done": total, "total": total, "status": "done"})
         except Exception as exc:  # noqa: BLE001
             disconnected = not device_snapshot(self.serial)["connected"]
             with self.lock:
                 self.batch["running"] = False
                 if disconnected:
                     self.pending_batch = files
+                    self._save_job(
+                        {
+                            "kind": "batch",
+                            "status": "paused",
+                            "serial": self.serial,
+                            "files": files,
+                        }
+                    )
                     self.batch["stage"] = "paused"
                     self.batch["error"] = "Phone disconnected. Reconnect to continue this batch."
                 else:
@@ -508,12 +746,17 @@ def make_handler(state: ReviewState):
                 self._send(200, html, "text/html; charset=utf-8")
                 return
             if parsed.path.startswith("/web/"):
-                name = Path(parsed.path).name
-                file_path = WEB_DIR / name
-                if not file_path.exists():
+                relative = Path(parsed.path[len("/web/"):])
+                file_path = (WEB_DIR / relative).resolve()
+                if WEB_DIR.resolve() not in file_path.parents and file_path != WEB_DIR.resolve():
+                    self._json(404, {"error": "not found"})
+                    return
+                if not file_path.is_file():
                     self._json(404, {"error": "not found"})
                     return
                 content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+                if file_path.suffix == ".js":
+                    content_type = "text/javascript; charset=utf-8"
                 self._send(200, file_path.read_bytes(), content_type)
                 return
             if parsed.path == "/api/plan":
@@ -600,6 +843,8 @@ def make_handler(state: ReviewState):
 def serve(data_dir: Path, host: str = "127.0.0.1", port: int = 8765, serial: str | None = None, open_browser: bool = True) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     state = ReviewState(data_dir, serial=serial)
+    if state.device_linked and (state.pending_delete or state.pending_batch or state.pending_inventory):
+        state._resume_pending()
     server = ThreadingHTTPServer((host, port), make_handler(state))
     url = f"http://{host}:{port}/"
     print(f"Review UI: {url}")

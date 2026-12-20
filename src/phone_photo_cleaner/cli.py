@@ -12,14 +12,17 @@ import time
 
 from phone_photo_cleaner.adb import (
     AdbError,
-    delete_file,
+    trash_files,
     list_devices,
+    list_favorite_paths,
     list_images,
+    mark_favorites,
+    phone_paths,
     require_device,
 )
 from phone_photo_cleaner.quality import FaceModelError, ensure_face_model
 from phone_photo_cleaner.pipeline import analyze_files
-from phone_photo_cleaner.report import build_plan, write_json, write_markdown
+from phone_photo_cleaner.report import build_incremental_plan, build_plan, write_json, write_markdown
 from phone_photo_cleaner.review import serve
 
 DEFAULT_PATHS = [
@@ -40,7 +43,7 @@ def cmd_devices(_: argparse.Namespace) -> int:
         print("No devices found.")
         return 1
     for device in devices:
-        model = device.get("model", "?")
+        model = device.get("display_name") or device.get("model", "?")
         print(f"{device['serial']}\t{device['state']}\t{model}")
     return 0
 
@@ -70,20 +73,65 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if args.limit:
         files = files[: args.limit]
     out_dir = _data_dir(args.out_dir)
-    analyzed = analyze_files(
-        serial,
-        files,
-        cache=Path(args.cache),
-        preview_dir=Path(args.preview_dir),
-        analysis_path=out_dir / "analysis.json",
-        blur_threshold=args.blur_threshold,
-        workers=args.workers or None,
-        pull_workers=args.pull_workers,
-    )
-    plan = build_plan(analyzed, max_distance=args.max_distance)
-    write_json(out_dir / "analysis.json", {"serial": serial, "photos": analyzed})
-    write_json(out_dir / "plan.json", plan)
-    write_markdown(out_dir / "plan.md", plan)
+    analysis_path = out_dir / "analysis.json"
+    analyzed: list[dict] = []
+    plan: dict | None = None
+    if analysis_path.exists():
+        previous = json.loads(analysis_path.read_text(encoding="utf-8"))
+        analyzed = list(previous.get("photos") or [])
+        done = {item["remote_path"] for item in analyzed}
+        files = [item for item in files if item["path"] not in done]
+        if (out_dir / "plan.json").exists() and analyzed:
+            plan = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
+        print(f"Resuming with {len(analyzed)} photos already analyzed, {len(files)} left")
+    batch_size = 1000
+    for start in range(0, len(files), batch_size):
+        batch = files[start : start + batch_size]
+        fresh = analyze_files(
+            serial,
+            batch,
+            cache=Path(args.cache),
+            preview_dir=Path(args.preview_dir),
+            analysis_path=analysis_path,
+            checkpoint_cb=lambda fresh, serial=serial, analysis_path=analysis_path: write_json(
+                analysis_path,
+                {
+                    "serial": serial,
+                    "photos": sorted(
+                        {
+                            item["remote_path"]: item
+                            for item in (
+                                json.loads(analysis_path.read_text(encoding="utf-8")).get("photos", [])
+                                if analysis_path.exists()
+                                else []
+                            )
+                            + fresh
+                        }.values(),
+                        key=lambda item: item["remote_path"],
+                    ),
+                },
+            ),
+            blur_threshold=args.blur_threshold,
+            workers=args.workers or None,
+            pull_workers=args.pull_workers,
+            thumbs_dir=out_dir / "thumbs",
+        )
+        mark_favorites(fresh, list_favorite_paths(serial))
+        mark_favorites(analyzed, list_favorite_paths(serial))
+        if plan is None:
+            analyzed = fresh
+            plan = build_plan(analyzed, max_distance=args.max_distance)
+        else:
+            plan = build_incremental_plan(analyzed, fresh, plan, max_distance=args.max_distance)
+            merged = {item["remote_path"]: item for item in analyzed}
+            for item in fresh:
+                merged[item["remote_path"]] = item
+            analyzed = sorted(merged.values(), key=lambda item: item["remote_path"])
+        write_json(out_dir / "analysis.json", {"serial": serial, "photos": analyzed})
+        write_json(out_dir / "plan.json", plan)
+        write_markdown(out_dir / "plan.md", plan)
+    if plan is None:
+        plan = build_plan([], max_distance=args.max_distance)
     print(
         f"Analyzed {plan['photo_count']} photos, "
         f"{plan['delete_count']} delete candidates, "
@@ -102,19 +150,40 @@ def cmd_delete(args: argparse.Namespace) -> int:
     for item in candidates:
         print(f"  {item['remote_path']}")
     if not args.apply:
-        print("Dry run only. Re-run with --apply --yes to move them to the phone trash folder.")
+        print("Dry run only. Re-run with --apply --yes to move them to the phone Gallery trash.")
         return 0
     if not args.yes:
         print("Refusing to delete without --yes")
         return 2
-    print(f"Moving {len(candidates)} files ({reclaimable / (1024 ** 2):.1f} MB) to /sdcard/PhonePhotoCleanerTrash")
-    deleted = 0
-    for item in candidates:
-        delete_file(serial, item["remote_path"])
-        deleted += 1
-        print(f"trashed {item['remote_path']}")
-    print(f"Moved {deleted} files to the phone trash folder")
-    return 0
+    print(f"Moving {len(candidates)} files ({reclaimable / (1024 ** 2):.1f} MB) to the phone Gallery trash")
+    deleted_path = Path(args.plan).resolve().parent / "deleted.json"
+    already = set()
+    if deleted_path.exists():
+        already = set(json.loads(deleted_path.read_text(encoding="utf-8")).get("deleted", []))
+    favorites = list_favorite_paths(serial)
+    targets = [
+        item["remote_path"]
+        for item in candidates
+        if item["remote_path"] not in already and not (phone_paths(item["remote_path"]) & favorites)
+    ]
+    deleted = sorted(already)
+    errors: list[dict] = []
+    for start in range(0, len(targets), 24):
+        chunk = targets[start : start + 24]
+        try:
+            chunk_deleted, chunk_errors = trash_files(serial, chunk)
+        except AdbError:
+            deleted_path.write_text(json.dumps({"deleted": deleted}, indent=2), encoding="utf-8")
+            raise
+        deleted.extend(chunk_deleted)
+        errors.extend(chunk_errors)
+        deleted_path.write_text(json.dumps({"deleted": sorted(set(deleted))}, indent=2), encoding="utf-8")
+        for path in chunk_deleted:
+            print(f"trashed {path}")
+    for item in errors:
+        print(f"failed {item['path']}: {item['error']}")
+    print(f"Moved {len(deleted) - len(already)} files to the phone Gallery trash")
+    return 1 if errors else 0
 
 
 def _adb_install_hint() -> str:
@@ -142,7 +211,7 @@ def choose_device(serial: str | None, wait_seconds: int = 60) -> str:
                 raise AdbError("multiple devices connected; pass --serial")
             print("More than one phone is connected:")
             for index, device in enumerate(ready, start=1):
-                print(f"  {index}. {device['serial']}  {device.get('model', '?')}")
+                print(f"  {index}. {device['serial']}  {device.get('display_name') or device.get('model', '?')}")
             choice = input("Select a device number: ").strip()
             if choice.isdigit() and 1 <= int(choice) <= len(ready):
                 return ready[int(choice) - 1]["serial"]
@@ -160,23 +229,30 @@ def cmd_start(args: argparse.Namespace) -> int:
     serial = choose_device(args.serial)
     ensure_face_model()
     out_dir = _data_dir(args.data_dir)
-    if (out_dir / "plan.json").exists() and (out_dir / "analysis.json").exists():
+    if (out_dir / "job.json").exists() or (
+        (out_dir / "plan.json").exists() and (out_dir / "analysis.json").exists()
+    ):
         print("Existing analysis found. Opening the review page.")
         serve(out_dir, host=args.host, port=args.port, serial=serial, open_browser=not args.no_browser)
         return 0
     inventory_path = out_dir / "inventory.json"
-    files = list_images(serial, DEFAULT_PATHS)
-    write_json(
-        inventory_path,
-        {
-            "serial": serial,
-            "paths": DEFAULT_PATHS,
-            "count": len(files),
-            "bytes": sum(int(item["size"]) for item in files),
-            "files": files,
-        },
-    )
-    print(f"Found {len(files)} images")
+    if inventory_path.exists():
+        inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+        files = list(inventory.get("files") or [])
+        print(f"Resuming inventory with {len(files)} images")
+    else:
+        files = list_images(serial, DEFAULT_PATHS)
+        write_json(
+            inventory_path,
+            {
+                "serial": serial,
+                "paths": DEFAULT_PATHS,
+                "count": len(files),
+                "bytes": sum(int(item["size"]) for item in files),
+                "files": files,
+            },
+        )
+        print(f"Found {len(files)} images")
     batch = files[: args.limit]
     analyzed = analyze_files(
         serial,
@@ -184,7 +260,13 @@ def cmd_start(args: argparse.Namespace) -> int:
         cache=out_dir / "cache",
         preview_dir=out_dir / "previews",
         analysis_path=out_dir / "analysis.json",
+        thumbs_dir=out_dir / "thumbs",
+        checkpoint_cb=lambda fresh: write_json(
+            out_dir / "analysis.json",
+            {"serial": serial, "photos": fresh},
+        ),
     )
+    mark_favorites(analyzed, list_favorite_paths(serial))
     plan = build_plan(analyzed)
     write_json(out_dir / "analysis.json", {"serial": serial, "photos": analyzed})
     write_json(out_dir / "plan.json", plan)
@@ -225,7 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--blur-threshold", type=float, default=60.0)
     analyze.add_argument("--max-distance", type=int, default=8)
     analyze.add_argument("--workers", type=int, default=0, help="Analysis worker processes")
-    analyze.add_argument("--pull-workers", type=int, default=3, help="Concurrent ADB pulls")
+    analyze.add_argument("--pull-workers", type=int, default=1, help="Concurrent ADB pulls")
     analyze.set_defaults(func=cmd_analyze)
 
     delete = sub.add_parser("delete", help="Delete plan candidates; dry-run by default")
