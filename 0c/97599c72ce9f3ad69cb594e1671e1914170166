@@ -1,0 +1,65 @@
+README.md
+  s_1c742350eb1925::t_c039ee623e32d8 3
+src/phone_photo_cleaner/review.py
+  s_1c742350eb1925::t_11fd533e26ac11 8,16-24,40-41,56-60,62,81-90,119-126,132,154-158,195-210,245-289,308-328,356,368-369,372-376,380-382,423-426,431,449,463-475,493-501,508-510,517-525,529,532,534,542-550,554,556-558,560-573,582-583,593,611-618,628,641-653,658-667,675-676,682-683,696,702-704,711-718,749-754,758-759,846-847
+src/phone_photo_cleaner/web/app.css
+  s_1c742350eb1925::t_73758939228e6d 1-16,18-25,30,32-35,38-49,53-54,56-57,60,62-63,67-69,71,75-78,83-84,89-91,96,102-103,106-113,117-121,124-128,131-135,137-161,163-168,170-172,175-178,180-183,186-191,194-197,200-231,235-242,247,252,258-265,272-273,276-289,292,296,299-300,303-306,308-310,313-317,320,325,331-332,335,337-348,350-354,356-360,363-367,370-372,375-379,382-389,393-395,397-398,402-403,410-412,415-416
+src/phone_photo_cleaner/web/app.js
+  s_1c742350eb1925::t_4f5b7457f93570 1-5,12-14,16,25-38,41-46,48-50,53-55,58-76,79-88,90-102,104-116,119-122,124-133,135-145,148-155,157-164,166-179,181-193,195-207,210-220,222,224-423,426
+src/phone_photo_cleaner/web/vendor/hooks.module.js
+  s_7bb0ca2806934f::t_1815c886bacfec 1-2
+src/phone_photo_cleaner/web/vendor/htm.module.js
+  s_7bb0ca2806934f::t_46984db29ffa96 1
+src/phone_photo_cleaner/web/vendor/preact.module.js
+  s_7bb0ca2806934f::t_25f9a8a740022a 1-2
+pyproject.toml
+  s_1c742350eb1925::t_f3b5390c220327 29
+skills/phone-photo-cleaner/SKILL.md
+  s_1c742350eb1925::t_dedc5f0d1cb269 17,19,44,55
+src/phone_photo_cleaner/adb.py
+  s_1c742350eb1925::t_5d1ea355d03394 45-71,86-89,192,209-252,254-261,264-267,269-342,346-436
+src/phone_photo_cleaner/cli.py
+  s_1c742350eb1925::t_225b2744937876 15,17,19-20,25,46,76-134,153,158-186,214,232-234,239-255,263-267,269,310
+src/phone_photo_cleaner/duplicates.py
+  s_1c742350eb1925::t_682d8d0ad073a1 17-19,109,116-122,145-158,163,170-174,184,193-199,204-207,217-256,276-296,322,415-419,469-471,474-476,517
+src/phone_photo_cleaner/pipeline.py
+  s_1c742350eb1925::t_b4d81bfc00c5f5 7,10,15,17-18,21,26-28,36-39,54-64,92-130,133-137,144,147-162,164-182,193,195-196,200-203,205,214,219-222,239,242,252-254,256,260,263,277-278,283-287,292-300,306-319,322
+src/phone_photo_cleaner/report.py
+  s_1c742350eb1925::t_e011a0e24b67a6 14-17,27-32,52,65-71,83-88,99,232
+src/phone_photo_cleaner/web/index.html
+  s_1c742350eb1925::t_fc20a123b70571 8-16,19-20
+tests/test_device.py
+  s_1c742350eb1925::t_9cd0a8e296cf87 1,7,14-121
+tests/test_duplicates.py
+  s_1c742350eb1925::t_0b7e3a06fa8454 134-166,232,248-278
+tests/test_pipeline.py
+  s_1c742350eb1925::t_69153ac5c7838f 1-59
+tests/test_quality.py
+  s_1c742350eb1925::t_3580d61dd20776 61-93
+tests/test_review.py
+  s_1c742350eb1925::t_7c24c08e6d186a 1,13-57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0c97599c72ce9f3ad69cb594e1671e1914170166",
+  "prompts": {},
+  "sessions": {
+    "s_1c742350eb1925": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "8a1c77b4-79ec-4d87-9df2-32bd044e79d7",
+        "model": "headless"
+      },
+      "human_author": "Daniel Darritchon <daniel.darritchon@front.com>"
+    },
+    "s_7bb0ca2806934f": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "cd3c740c-6ab9-4f06-9f8e-83a7eeb6d483",
+        "model": "headless"
+      },
+      "human_author": "Daniel Darritchon <daniel.darritchon@front.com>"
+    }
+  }
+}
