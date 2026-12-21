@@ -1,0 +1,51 @@
+src/phone_photo_cleaner/adb.py
+  s_7bb0ca2806934f::t_14be0e392bdca6 488-497,503
+src/phone_photo_cleaner/haarcascade_eye.xml
+  s_7bb0ca2806934f::t_3761ae1bd6f6d1 1-12213
+src/phone_photo_cleaner/haarcascade_frontalcatface_extended.xml
+  s_7bb0ca2806934f::t_495de79bcfdf7f 1-13394
+src/phone_photo_cleaner/haarcascade_frontalface_default.xml
+  s_7bb0ca2806934f::t_80963631286cdf 1-33314
+src/phone_photo_cleaner/web/app.js
+  s_7bb0ca2806934f::t_e5764367315653 2,31-49,51,91-93,184-197,201,204,335-336,339-340,489-525,613-625
+NOTICE
+  s_7bb0ca2806934f::t_ac17bcffd776bd 1-21
+README.md
+  s_7bb0ca2806934f::t_dd7b25263952d4 12,128-129
+pyproject.toml
+  s_7bb0ca2806934f::t_0394bd33cf014c 36-47
+src/phone_photo_cleaner/cli.py
+  s_7bb0ca2806934f::t_b82e1ed752f255 24-25,113-119,121-126,425-427
+src/phone_photo_cleaner/pets.py
+  s_7bb0ca2806934f::t_2def06e234ef0d 1-207
+src/phone_photo_cleaner/pipeline.py
+  s_7bb0ca2806934f::t_6a53b8eab1ca3b 32,85-99,111-119,302-303,371,374-375,412-415,418,442-443
+src/phone_photo_cleaner/quality.py
+  s_7bb0ca2806934f::t_5302260b0beea7 12-13,19-27,39-43,57,100-102,112-115,172-315,338-345,364,372-408,412,417,420-502
+src/phone_photo_cleaner/report.py
+  s_7bb0ca2806934f::t_acf17fa8fc1a85 11,135,282
+src/phone_photo_cleaner/review.py
+  s_7bb0ca2806934f::t_dd147740109a0e 14,27-28,50,138-141,158-173,568,666-697,960-961,967-1026,1047-1048,1072-1073,1178-1201,1307-1330
+src/phone_photo_cleaner/web/app.css
+  s_7bb0ca2806934f::t_4d477bcded317e 245-317,561,564,567-574,580,585-612
+tests/test_quality.py
+  s_7bb0ca2806934f::t_1955612f944517 6-7,62-63,118-195
+tests/test_review.py
+  s_7bb0ca2806934f::t_7225a6f95f2314 28-48,101-122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "36cdc4a650e24605f1fc413c82560803e86122c9",
+  "prompts": {},
+  "sessions": {
+    "s_7bb0ca2806934f": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "cd3c740c-6ab9-4f06-9f8e-83a7eeb6d483",
+        "model": "headless"
+      },
+      "human_author": "Daniel Darritchon <daniel.darritchon@front.com>"
+    }
+  }
+}
