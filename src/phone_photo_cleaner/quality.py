@@ -19,7 +19,10 @@ MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task"
 )
-MODEL_PATH = Path.home() / ".cache" / "phone-photo-cleaner" / "face_landmarker.task"
+_CACHE_HOME = Path.home() / ".cache"
+_PREFERRED_MODEL = _CACHE_HOME / "open-photo-cleaner" / "face_landmarker.task"
+_LEGACY_MODEL = _CACHE_HOME / "phone-photo-cleaner" / "face_landmarker.task"
+MODEL_PATH = _LEGACY_MODEL if _LEGACY_MODEL.exists() and not _PREFERRED_MODEL.exists() else _PREFERRED_MODEL
 
 
 class FaceModelError(RuntimeError):
@@ -113,13 +116,25 @@ class FaceAnalyzer:
             from mediapipe.tasks.python.core import base_options as base_options_lib
         except ImportError as exc:
             raise FaceModelError("MediaPipe is required for face and eye checks.") from exc
-        options = vision.FaceLandmarkerOptions(
-            base_options=base_options_lib.BaseOptions(model_asset_path=str(model_path)),
-            num_faces=12,
-            min_face_detection_confidence=0.4,
-        )
         self._mp = mp
-        self._landmarker = vision.FaceLandmarker.create_from_options(options)
+        self._landmarker = self._create_landmarker(vision, base_options_lib, model_path)
+
+    def _create_landmarker(self, vision, base_options_lib, model_path: Path):
+        def build(delegate):
+            options = vision.FaceLandmarkerOptions(
+                base_options=base_options_lib.BaseOptions(
+                    model_asset_path=str(model_path),
+                    delegate=delegate,
+                ),
+                num_faces=12,
+                min_face_detection_confidence=0.4,
+            )
+            return vision.FaceLandmarker.create_from_options(options)
+
+        try:
+            return build(base_options_lib.BaseOptions.Delegate.GPU)
+        except (RuntimeError, ValueError, AttributeError):
+            return build(base_options_lib.BaseOptions.Delegate.CPU)
 
     def close(self) -> None:
         if self._landmarker is not None:

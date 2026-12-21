@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -27,14 +28,42 @@ from phone_photo_cleaner.review import serve
 
 DEFAULT_PATHS = [
     "/sdcard/DCIM/Camera",
-    "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images",
+]
+SCAN_FOLDERS = [
+    {"id": "camera", "label": "Camera", "path": "/sdcard/DCIM/Camera"},
+    {"id": "screenshots", "label": "Screenshots", "path": "/sdcard/DCIM/Screenshots"},
+    {"id": "pictures-screenshots", "label": "Pictures screenshots", "path": "/sdcard/Pictures/Screenshots"},
+    {"id": "whatsapp", "label": "WhatsApp images", "path": "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images"},
 ]
 
 
+def default_data_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    preferred = base / "open-photo-cleaner"
+    legacy = base / "phone-photo-cleaner"
+    if preferred.exists() or not legacy.exists():
+        return preferred
+    return legacy
+
+
+def resolve_data_dir(value: str | None = None) -> Path:
+    if value and value not in {"data", ""}:
+        path = Path(value)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    local = Path("data")
+    user_dir = default_data_dir()
+    if (local / "analysis.json").exists() and not (user_dir / "analysis.json").exists():
+        return local
+    user_dir.mkdir(parents=True, exist_ok=True)
+    return user_dir
+
+
 def _data_dir(value: str) -> Path:
-    path = Path(value)
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return resolve_data_dir(value)
 
 
 def cmd_devices(_: argparse.Namespace) -> int:
@@ -58,7 +87,8 @@ def cmd_inventory(args: argparse.Namespace) -> int:
         "bytes": sum(int(item["size"]) for item in files),
         "files": files,
     }
-    out = Path(args.out)
+    out = Path(args.out) if args.out else resolve_data_dir() / "inventory.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     write_json(out, payload)
     print(f"Found {payload['count']} images ({payload['bytes'] / (1024 ** 3):.2f} GB)")
     print(f"Wrote {out}")
@@ -68,11 +98,12 @@ def cmd_inventory(args: argparse.Namespace) -> int:
 def cmd_analyze(args: argparse.Namespace) -> int:
     ensure_face_model()
     serial = require_device(args.serial)
-    inventory = json.loads(Path(args.inventory).read_text(encoding="utf-8"))
+    out_dir = _data_dir(args.out_dir)
+    inventory_path = Path(args.inventory) if args.inventory else out_dir / "inventory.json"
+    inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
     files = inventory["files"]
     if args.limit:
         files = files[: args.limit]
-    out_dir = _data_dir(args.out_dir)
     analysis_path = out_dir / "analysis.json"
     analyzed: list[dict] = []
     plan: dict | None = None
@@ -90,8 +121,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         fresh = analyze_files(
             serial,
             batch,
-            cache=Path(args.cache),
-            preview_dir=Path(args.preview_dir),
+            cache=Path(args.cache) if args.cache else out_dir / "cache",
+            preview_dir=Path(args.preview_dir) if args.preview_dir else out_dir / "previews",
             analysis_path=analysis_path,
             checkpoint_cb=lambda fresh, serial=serial, analysis_path=analysis_path: write_json(
                 analysis_path,
@@ -143,23 +174,40 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 def cmd_delete(args: argparse.Namespace) -> int:
     serial = require_device(args.serial)
-    plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
-    candidates = plan["delete_candidates"]
+    plan_path = Path(args.plan) if args.plan else resolve_data_dir() / "plan.json"
+    args.plan = str(plan_path)
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    selected_path = Path(args.plan).resolve().parent / "selected.json"
+    selected = None
+    if selected_path.exists():
+        selected = set(json.loads(selected_path.read_text(encoding="utf-8")).get("selected", []))
+    candidates = [
+        item
+        for item in plan["delete_candidates"]
+        if selected is None or item["remote_path"] in selected
+    ]
     reclaimable = sum(int(item.get("size") or 0) for item in candidates)
     print(f"{len(candidates)} files marked for deletion ({reclaimable / (1024 ** 2):.1f} MB)")
     for item in candidates:
         print(f"  {item['remote_path']}")
     if not args.apply:
-        print("Dry run only. Re-run with --apply --yes to move them to the phone Gallery trash.")
+        extra = " --permanent" if args.permanent else ""
+        print(f"Dry run only. Re-run with --apply --yes{extra} to {'permanently delete them' if args.permanent else 'move them to the phone Gallery trash'}.")
         return 0
     if not args.yes:
         print("Refusing to delete without --yes")
         return 2
-    print(f"Moving {len(candidates)} files ({reclaimable / (1024 ** 2):.1f} MB) to the phone Gallery trash")
+    permanent = bool(args.permanent)
+    destination = "permanently delete" if permanent else "move to the phone Gallery trash"
+    print(f"Going to {destination} {len(candidates)} files ({reclaimable / (1024 ** 2):.1f} MB)")
     deleted_path = Path(args.plan).resolve().parent / "deleted.json"
     already = set()
+    sizes: dict[str, int] = {}
     if deleted_path.exists():
-        already = set(json.loads(deleted_path.read_text(encoding="utf-8")).get("deleted", []))
+        payload = json.loads(deleted_path.read_text(encoding="utf-8"))
+        already = set(payload.get("deleted", []))
+        sizes = {str(path): int(size) for path, size in (payload.get("sizes") or {}).items()}
+    candidate_sizes = {item["remote_path"]: int(item.get("size") or 0) for item in candidates}
     favorites = list_favorite_paths(serial)
     targets = [
         item["remote_path"]
@@ -171,18 +219,44 @@ def cmd_delete(args: argparse.Namespace) -> int:
     for start in range(0, len(targets), 24):
         chunk = targets[start : start + 24]
         try:
-            chunk_deleted, chunk_errors = trash_files(serial, chunk)
+            chunk_deleted, chunk_errors = trash_files(serial, chunk, permanent=permanent)
         except AdbError:
-            deleted_path.write_text(json.dumps({"deleted": deleted}, indent=2), encoding="utf-8")
+            deleted_path.write_text(
+                json.dumps(
+                    {
+                        "deleted": deleted,
+                        "saved_bytes": sum(sizes.get(path, 0) for path in deleted),
+                        "sizes": sizes,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
             raise
         deleted.extend(chunk_deleted)
         errors.extend(chunk_errors)
-        deleted_path.write_text(json.dumps({"deleted": sorted(set(deleted))}, indent=2), encoding="utf-8")
         for path in chunk_deleted:
-            print(f"trashed {path}")
+            if candidate_sizes.get(path):
+                sizes[path] = candidate_sizes[path]
+        unique = sorted(set(deleted))
+        deleted_path.write_text(
+            json.dumps(
+                {
+                    "deleted": unique,
+                    "saved_bytes": sum(sizes.get(path, 0) for path in unique),
+                    "sizes": {path: sizes[path] for path in unique if path in sizes},
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        for path in chunk_deleted:
+            print(f"{'deleted' if permanent else 'trashed'} {path}")
     for item in errors:
         print(f"failed {item['path']}: {item['error']}")
-    print(f"Moved {len(deleted) - len(already)} files to the phone Gallery trash")
+    verb = "Permanently deleted" if permanent else "Moved"
+    suffix = "" if permanent else " to the phone Gallery trash"
+    print(f"{verb} {len(deleted) - len(already)} files{suffix}")
     return 1 if errors else 0
 
 
@@ -278,7 +352,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="ppc", description="Clean unwanted phone photos over ADB")
+    parser = argparse.ArgumentParser(prog="opc", description="Clean unwanted phone photos over ADB")
     parser.add_argument("--serial", help="ADB device serial")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -286,7 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     devices.set_defaults(func=cmd_devices)
 
     start = sub.add_parser("start", help="Connect a phone, analyze the first batch, and open review")
-    start.add_argument("--data-dir", default="data")
+    start.add_argument("--data-dir", default="")
     start.add_argument("--limit", type=int, default=1000)
     start.add_argument("--host", default="127.0.0.1")
     start.add_argument("--port", type=int, default=8765)
@@ -295,14 +369,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     inventory = sub.add_parser("inventory", help="List images on the phone")
     inventory.add_argument("--paths", nargs="+", default=DEFAULT_PATHS)
-    inventory.add_argument("--out", default="data/inventory.json")
+    inventory.add_argument("--out", default="")
     inventory.set_defaults(func=cmd_inventory)
 
     analyze = sub.add_parser("analyze", help="Pull, score, and build a cleanup plan")
-    analyze.add_argument("--inventory", default="data/inventory.json")
-    analyze.add_argument("--cache", default="data/cache")
-    analyze.add_argument("--preview-dir", default="data/previews")
-    analyze.add_argument("--out-dir", default="data")
+    analyze.add_argument("--inventory", default="")
+    analyze.add_argument("--cache", default="")
+    analyze.add_argument("--preview-dir", default="")
+    analyze.add_argument("--out-dir", default="")
     analyze.add_argument("--limit", type=int, default=0, help="Analyze only the first N files")
     analyze.add_argument("--blur-threshold", type=float, default=60.0)
     analyze.add_argument("--max-distance", type=int, default=8)
@@ -311,32 +385,34 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.set_defaults(func=cmd_analyze)
 
     delete = sub.add_parser("delete", help="Delete plan candidates; dry-run by default")
-    delete.add_argument("--plan", default="data/plan.json")
+    delete.add_argument("--plan", default="")
     delete.add_argument("--apply", action="store_true")
     delete.add_argument("--yes", action="store_true")
+    delete.add_argument("--permanent", action="store_true", help="Delete immediately instead of moving photos to Gallery trash")
     delete.set_defaults(func=cmd_delete)
 
     review = sub.add_parser("review", help="Open the visual review UI")
-    review.add_argument("--data-dir", default="data")
+    review.add_argument("--data-dir", default="")
     review.add_argument("--host", default="127.0.0.1")
     review.add_argument("--port", type=int, default=8765)
     review.add_argument("--no-browser", action="store_true")
     review.set_defaults(func=cmd_review)
 
     regroup = sub.add_parser("regroup", help="Rebuild the cleanup plan from an existing analysis")
-    regroup.add_argument("--analysis", default="data/analysis.json")
-    regroup.add_argument("--out-dir", default="data")
+    regroup.add_argument("--analysis", default="")
+    regroup.add_argument("--out-dir", default="")
     regroup.add_argument("--max-distance", type=int, default=8)
     regroup.set_defaults(func=cmd_regroup)
     return parser
 
 
 def cmd_regroup(args: argparse.Namespace) -> int:
-    analysis = json.loads(Path(args.analysis).read_text(encoding="utf-8"))
+    out_dir = _data_dir(args.out_dir)
+    analysis_path = Path(args.analysis) if args.analysis else out_dir / "analysis.json"
+    analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
     photos = analysis["photos"]
     plan = build_plan(photos, max_distance=args.max_distance)
-    out_dir = _data_dir(args.out_dir)
-    write_json(Path(args.analysis), analysis)
+    write_json(analysis_path, analysis)
     write_json(out_dir / "plan.json", plan)
     write_markdown(out_dir / "plan.md", plan)
     print(
@@ -348,7 +424,7 @@ def cmd_regroup(args: argparse.Namespace) -> int:
 
 def cmd_review(args: argparse.Namespace) -> int:
     serve(
-        Path(args.data_dir),
+        resolve_data_dir(args.data_dir),
         host=args.host,
         port=args.port,
         serial=args.serial,

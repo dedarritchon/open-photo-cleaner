@@ -3,30 +3,37 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "phone-photo-cleaner"
+name = "open-photo-cleaner"
 version = "0.1.0"
-description = "ADB photo cleanup: blurry shots, copies, and best-of-group keepers."
+description = "Local Android photo cleanup over ADB: blurry shots, copies, and best-of-group keepers."
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
 dependencies = [
   "numpy>=1.26",
   "opencv-python-headless>=4.9",
   "Pillow>=10.0",
+  "pillow-heif>=0.16",
   "ImageHash>=4.3",
   "mediapipe>=0.10",
 ]
+
+[project.urls]
+Homepage = "https://github.com/dedarritchon/open-photo-cleaner"
+Repository = "https://github.com/dedarritchon/open-photo-cleaner"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
+opc = "phone_photo_cleaner.cli:main"
 ppc = "phone_photo_cleaner.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-phone_photo_cleaner = ["web/*", "web/vendor/*", "web/fonts/*"]
+phone_photo_cleaner = ["web/*", "web/vendor/*", "web/fonts/*", "trash-helper.jar", "preview-helper.jar"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

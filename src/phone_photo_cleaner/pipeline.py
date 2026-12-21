@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import tarfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import cv2
 from PIL import Image
 
-from phone_photo_cleaner.adb import AdbError, pull_file, pull_files_tar
+try:
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+    HEIC_SUPPORTED = True
+except ImportError:
+    HEIC_SUPPORTED = False
+
+from phone_photo_cleaner.adb import AdbError, pull_file, pull_files_tar, pull_phone_previews, remote_sha256
 from phone_photo_cleaner.duplicates import (
     center_phash_bgr,
     file_sha256,
@@ -104,6 +113,67 @@ def default_workers(requested: int | None = None) -> int:
     return DEFAULT_WORKERS
 
 
+def media_bytes(*directories: Path) -> int:
+    total = 0
+    for directory in directories:
+        if not directory.exists():
+            continue
+        for path in directory.rglob("*"):
+            if path.is_file():
+                total += path.stat().st_size
+    return total
+
+
+def cleanup_review_media(
+    cache: Path,
+    preview_dir: Path,
+    thumbs_dir: Path,
+    photos: list[dict],
+    keep_paths: set[str],
+) -> int:
+    """Drop local photo files that the current review screen no longer needs."""
+    keep_preview: set[Path] = set()
+    keep_thumb: set[Path] = set()
+    keep_cache: set[Path] = set()
+    keep_framing: set[Path] = set()
+    for photo in photos:
+        remote = str(photo.get("remote_path") or "")
+        preview = Path(photo.get("preview_path") or "")
+        local = Path(photo.get("local_path") or "")
+        framing = Path(photo.get("framing_path") or "")
+        if framing.name:
+            keep_framing.add(framing)
+        elif preview.name:
+            keep_framing.add(framing_path_for(preview))
+        if remote not in keep_paths:
+            continue
+        if preview.name:
+            keep_preview.add(preview)
+            keep_thumb.add(thumbs_dir / f"{preview.stem}.jpg")
+        if local.name:
+            keep_cache.add(local)
+            keep_thumb.add(thumbs_dir / f"{local.stem}.jpg")
+    removed = 0
+
+    def sweep(directory: Path, keep: set[Path]) -> None:
+        nonlocal removed
+        if not directory.exists():
+            return
+        keep_resolved = {path.resolve() for path in keep if path.name}
+        for path in directory.iterdir():
+            if not path.is_file():
+                continue
+            if path.resolve() in keep_resolved:
+                continue
+            path.unlink()
+            removed += 1
+
+    sweep(preview_dir, keep_preview | keep_framing)
+    sweep(thumbs_dir, keep_thumb)
+    sweep(cache, keep_cache)
+    return removed
+
+
 def cleanup_originals(cache: Path, preview_dir: Path, scored: dict[tuple[str, int], dict] | None = None) -> int:
     """Delete leftover full-size originals once a preview and score already exist."""
     if not cache.exists():
@@ -120,7 +190,7 @@ def cleanup_originals(cache: Path, preview_dir: Path, scored: dict[tuple[str, in
         if not preview.exists():
             try:
                 make_preview(local, preview)
-            except OSError:
+            except (OSError, Image.DecompressionBombError):
                 continue
         if preview.exists():
             local.unlink()
@@ -149,6 +219,18 @@ def analyze_local(job: dict) -> dict:
         if local.exists():
             make_preview(local, preview)
             sha256 = file_sha256(local)
+        elif preview.exists():
+            with Image.open(preview) as image:
+                long_side = max(image.size)
+            if long_side > PREVIEW_MAX_SIDE:
+                source = preview.with_name(preview.stem + ".source.jpg")
+                preview.replace(source)
+                try:
+                    make_preview(source, preview)
+                finally:
+                    source.unlink(missing_ok=True)
+        if not preview.exists():
+            raise FileNotFoundError(job["remote_path"])
         bgr = load_bgr(preview)
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         phash = perceptual_hash_image(Image.fromarray(rgb))
@@ -209,6 +291,9 @@ def analyze_files(
     for index, item in enumerate(files, start=1):
         remote = str(item["path"])
         size = int(item["size"])
+        if Path(remote).suffix.lower() in {".heic", ".heif"} and not HEIC_SUPPORTED:
+            print(f"Skipping {remote}: HEIC support is not installed")
+            continue
         local = local_path_for(cache, index, remote, size)
         preview = preview_path_for(preview_dir, local)
         thumb = thumb_path_for(thumbs_dir, preview)
@@ -256,35 +341,42 @@ def analyze_files(
         nonlocal pulled
         if not missing:
             return
-        destinations = {job["remote_path"]: Path(job["local_path"]) for job in missing}
         already = pulled
+        preview_destinations = {job["remote_path"]: Path(job["preview_path"]) for job in missing}
 
         def on_pull(done: int, total: int, current: str) -> None:
             report("pulling", already + done, max(len(missing_all), 1), current)
 
+        failed = list(preview_destinations)
         try:
-            pull_files_tar(
+            failed = pull_phone_previews(
                 serial,
                 [job["remote_path"] for job in missing],
-                destinations,
+                preview_destinations,
                 progress_cb=on_pull,
             )
-            if all(
-                Path(job["local_path"]).exists()
-                and Path(job["local_path"]).stat().st_size == int(job["size"])
-                for job in missing
-            ):
-                pulled = already + len(missing)
-                report("pulling", pulled, max(len(missing_all), 1), missing[-1]["remote_path"])
-                return
-        except (AdbError, OSError, KeyError):
-            pass
-        remaining = [job for job in missing if not Path(job["local_path"]).exists()]
-        pulled = already + (len(missing) - len(remaining))
+        except (AdbError, OSError, KeyError, tarfile.TarError):
+            failed = [job["remote_path"] for job in missing]
+        try:
+            hashes = remote_sha256(serial, [job["remote_path"] for job in missing])
+        except AdbError:
+            hashes = {}
+        for job in missing:
+            digest = hashes.get(job["remote_path"]) or hashes.get(job["remote_path"].replace("/sdcard/", "/storage/emulated/0/"))
+            if digest:
+                job["sha256"] = digest
+        remaining = [
+            job
+            for job in missing
+            if job["remote_path"] in failed or not Path(job["preview_path"]).exists() or not job.get("sha256")
+        ]
         for job in remaining:
+            if Path(job["preview_path"]).exists() and job.get("sha256"):
+                continue
             pull_file(serial, job["remote_path"], Path(job["local_path"]))
-            pulled += 1
-            report("pulling", pulled, max(len(missing_all), 1), job["remote_path"])
+            job["sha256"] = job.get("sha256") or ""
+        pulled = already + len(missing)
+        report("pulling", pulled, max(len(missing_all), 1), missing[-1]["remote_path"])
 
     analyzed = list(reused)
     scored = 0
@@ -308,7 +400,12 @@ def analyze_files(
             pull_missing([job for job in window if job["needs_pull"]])
             analyze_futures = [analyze_pool.submit(analyze_local, job) for job in window]
             for future in as_completed(analyze_futures):
-                result = future.result()
+                try:
+                    result = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"Skipping unreadable photo: {exc}")
+                    scored += 1
+                    continue
                 analyzed.append(result)
                 scored += 1
                 report("scoring", scored, total_jobs, result["remote_path"])

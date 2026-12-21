@@ -8,12 +8,18 @@ function mb(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function space(bytes) {
+  const value = Number(bytes) || 0;
+  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  return mb(value);
+}
+
 function groupNeedsReview(group) {
   if (group.members.some((member) => member.action === "review" || member.reasons.includes("score_too_close"))) {
     return true;
   }
   const kept = group.members.filter((member) => member.action === "keep");
-  const dropped = group.members.filter((member) => member.action === "delete");
+  const dropped = group.members.filter((member) => member.action === "delete" && !member.reasons.includes("near_copy"));
   if (kept.some((member) => member.reasons.includes("eyes_closed"))) return true;
   if (!kept.length || !dropped.length) return false;
   const cutoff = Math.min(...kept.map((member) => member.score));
@@ -27,6 +33,7 @@ function reasonLabel(member) {
     best_in_group: "Best shot in this group",
     kept_for_group_size: "Kept because the group is large",
     lower_quality_copy: "Weaker copy",
+    near_copy: "Nearly identical, lower score",
     blurry: "Looks blurry",
     eyes_closed: "Eyes look closed",
     blurry_unique: "Only copy, but looks blurry",
@@ -50,6 +57,18 @@ function stepPercent(step) {
   return Math.max(0, Math.min(100, Math.round((step.done / step.total) * 100)));
 }
 
+function batchProgress(batch) {
+  const steps = Object.entries(STEP_LABELS).map(([key, label]) => {
+    const step = (batch && batch.steps && batch.steps[key]) || { done: 0, total: 0, status: "pending" };
+    return { key, label, ...step, percent: stepPercent(step) };
+  });
+  const active = steps.find((step) => step.status === "active") || steps.find((step) => step.status !== "done") || steps[steps.length - 1];
+  const doneSteps = steps.filter((step) => step.status === "done").length;
+  const overall = Math.round(((doneSteps + (active && active.status === "active" ? active.percent / 100 : 0)) / steps.length) * 100);
+  const current = batch && batch.current ? batch.current.split("/").pop() : "";
+  return { steps, active, overall, current };
+}
+
 function deviceLabel(device, serial) {
   const current = ((device && device.devices) || []).find((item) => item.serial === serial) || {};
   return current.display_name || current.model || serial || "phone";
@@ -61,11 +80,13 @@ function App() {
   const [notice, setNotice] = useState("");
   const [lightbox, setLightbox] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [autoConfirmOpen, setAutoConfirmOpen] = useState(false);
 
   const phoneConnected = Boolean(device && device.connected);
   const showPhotos = Boolean(plan && plan.show_photos !== false && phoneConnected);
   const batchRunning = Boolean(plan && plan.batch && plan.batch.running);
-  const analyzed = plan ? (plan.batch ? plan.batch.analyzed_count : plan.photo_count) : 0;
+  const analyzed = plan ? (plan.folder_analyzed_count ?? (plan.batch ? plan.batch.analyzed_count : plan.photo_count)) : 0;
+  const inventoryCount = plan ? (plan.folder_inventory_count ?? (plan.batch ? plan.batch.inventory_count : plan.photo_count)) : 0;
 
   async function loadPlan() {
     const response = await fetch("/api/plan");
@@ -74,6 +95,23 @@ function App() {
     if (next.device) setDevice(next.device);
     if (next.batch && next.batch.running) pollBatch();
     if (next.progress && next.progress.running) pollProgress();
+    if (next.auto && next.auto.running) pollAuto();
+  }
+
+  async function pollAuto() {
+    const response = await fetch("/api/plan");
+    const next = await response.json();
+    setPlan(next);
+    if (next.device) setDevice(next.device);
+    if (next.auto && next.auto.running) {
+      setTimeout(pollAuto, 500);
+      return;
+    }
+    if (next.auto && next.auto.stage === "done") {
+      const permanent = Boolean(next.settings && next.settings.delete_permanently);
+      setNotice(`Auto mode finished. ${permanent ? "Permanently deleted" : "Moved"} ${next.auto.deleted} recommended photos${permanent ? "" : " to trash"}.`);
+    }
+    if (next.auto && next.auto.error) setNotice(next.auto.error);
   }
 
   async function pollBatch() {
@@ -98,7 +136,8 @@ function App() {
     }
     if (payload.plan) setPlan(payload.plan);
     if (payload.errors && payload.errors.length) {
-      setNotice(`Moved ${payload.deleted.length} photos to Gallery trash. ${payload.errors.length} could not be moved.`);
+      const permanent = Boolean(plan && plan.settings && plan.settings.delete_permanently);
+      setNotice(`${permanent ? "Permanently deleted" : "Moved"} ${payload.deleted.length} photos${permanent ? "" : " to Gallery trash"}. ${payload.errors.length} could not be ${permanent ? "deleted" : "moved"}.`);
     }
   }
 
@@ -179,11 +218,40 @@ function App() {
     await loadPlan();
   }
 
+  async function saveFolders(paths) {
+    const response = await fetch("/api/paths", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths }),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      setNotice(result.error || "Could not save the photo folders");
+      return;
+    }
+    await loadPlan();
+  }
+
+  async function saveSettings(next) {
+    const response = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(next),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      setNotice(result.error || "Could not save settings");
+      return;
+    }
+    if (result.plan) setPlan(result.plan);
+    setNotice("Settings saved. Groups were rebuilt from the photos already analyzed.");
+  }
+
   async function startScan() {
     const response = await fetch("/api/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ size: 1000 }),
+      body: JSON.stringify({ size: plan?.settings?.batch_size || 1000 }),
     });
     const result = await response.json();
     if (!response.ok) {
@@ -197,7 +265,7 @@ function App() {
     const response = await fetch("/api/next-batch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ size: 1000 }),
+      body: JSON.stringify({ size: plan?.settings?.batch_size || 1000 }),
     });
     const result = await response.json();
     if (!response.ok) {
@@ -205,6 +273,25 @@ function App() {
       return;
     }
     pollBatch();
+  }
+
+  async function startAuto() {
+    setAutoConfirmOpen(false);
+    const response = await fetch("/api/auto", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      setNotice(result.error || "Could not start auto mode");
+      return;
+    }
+    pollAuto();
+  }
+
+  async function stopAuto() {
+    await fetch("/api/auto/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   }
 
   async function applyDeletes() {
@@ -228,6 +315,7 @@ function App() {
     if (phoneConnected) {
       const current = (device.devices || []).find((item) => item.serial === device.serial) || {};
       const model = deviceLabel(device, device.serial);
+      if (plan && plan.resume_delete) return `Connected to ${model}. Confirm again to finish moving the remaining photos to trash.`;
       return device.paused
         ? `Connected to ${model}. Resuming ${device.pending || "processing"}…`
         : `Connected to ${model}.`;
@@ -240,7 +328,7 @@ function App() {
     return device.paused
       ? "Choose the device and connect it to resume processing."
       : "Connect a phone to see its photo review.";
-  }, [device, phoneConnected]);
+  }, [device, phoneConnected, plan]);
 
   const lightboxItem = lightbox ? lightbox.items[lightbox.index] : null;
 
@@ -248,9 +336,9 @@ function App() {
     <div class="app">
       <header class="top">
         <div>
-          <p class="brand">Phone photo cleaner</p>
+          <p class="brand">Open Photo Cleaner</p>
           <h1>Choose what stays on the phone</h1>
-          <p class="lede">Compare similar shots, keep the stronger ones, and move the rest to Gallery trash after you confirm.</p>
+          <p class="lede">Compare similar shots, keep the stronger ones, and remove the rest after you confirm.</p>
         </div>
         ${showPhotos && plan ? html`
           <dl class="stats">
@@ -258,6 +346,8 @@ function App() {
             <div><dt>Groups</dt><dd>${plan.group_count}</dd></div>
             <div><dt>Selected</dt><dd>${plan.selected_count}</dd></div>
             <div><dt>Deleted</dt><dd>${plan.deleted_count ?? 0}</dd></div>
+            <div><dt>Saved</dt><dd>${space(plan.saved_bytes)}</dd></div>
+            <div><dt>Local files</dt><dd>${space(plan.cache_bytes)}</dd></div>
           </dl>
         ` : null}
       </header>
@@ -284,41 +374,140 @@ function App() {
       ${showPhotos && plan ? html`
         <section class="panel">
           <div>
-            <p>Analyzed ${analyzed} of ${plan.batch ? plan.batch.inventory_count : plan.photo_count} photos.</p>
-            ${plan.batch && (plan.batch.running || ["done", "error", "paused"].includes(plan.batch.stage)) ? html`
-              <ol class="steps">
-                ${Object.entries(STEP_LABELS).map(([key, label]) => {
-                  const step = (plan.batch.steps && plan.batch.steps[key]) || { done: 0, total: 0, status: "pending" };
-                  const current = plan.batch.current && plan.batch.stage === key ? ` · ${plan.batch.current.split("/").pop()}` : "";
-                  return html`
-                    <li class="step ${step.status}">
-                      <div class="step-head">
-                        <span>${label}</span>
-                        <span>${step.total ? `${step.done} / ${step.total}` : step.status === "done" ? "Done" : "Waiting"}</span>
-                      </div>
-                      <div class="track"><span style=${{ width: `${stepPercent(step)}%` }}></span></div>
-                      ${current ? html`<p class="step-current">${current.slice(3)}</p>` : null}
-                    </li>
-                  `;
-                })}
-              </ol>
+            <p>Analyzed ${analyzed} of ${inventoryCount} photos.</p>
+            ${plan.batch && (plan.batch.running || ["error", "paused"].includes(plan.batch.stage)) ? html`
+              ${(() => {
+                const progress = batchProgress(plan.batch);
+                return html`
+                  <div class="batch-meter">
+                    <div class="batch-meter-head">
+                      <span>${progress.active ? progress.active.label : "Batch"}</span>
+                      <span>${progress.active && progress.active.total ? `${progress.active.done} / ${progress.active.total}` : `${progress.overall}%`}</span>
+                    </div>
+                    <div class="meter"><span style=${{ width: `${progress.overall}%` }}></span></div>
+                    <ol class="batch-stages">
+                      ${progress.steps.map((step) => html`
+                        <li class=${step.status}>${step.label}</li>
+                      `)}
+                    </ol>
+                    ${progress.current ? html`<p class="step-current">${progress.current}</p>` : null}
+                  </div>
+                `;
+              })()}
               ${plan.batch.stage === "error" || plan.batch.stage === "paused" ? html`<p>${plan.batch.error || "Batch failed"}</p>` : null}
             ` : null}
           </div>
+          <label class="folder-select">
+            Folder
+            <select
+              disabled=${batchRunning}
+              value=${(plan.scan_paths || [])[0] || ""}
+              onChange=${(event) => saveFolders([event.target.value])}
+            >
+              ${(plan.scan_folders || []).map((folder) => html`
+                <option value=${folder.path}>${folder.label}</option>
+              `)}
+            </select>
+          </label>
           <div class="actions">
             ${analyzed === 0 ? html`
               <button type="button" disabled=${!phoneConnected || batchRunning} onClick=${startScan}>Start scan</button>
             ` : null}
-            <button type="button" class="secondary" disabled=${batchRunning || !plan.next_batch_available || analyzed === 0} onClick=${loadNextBatch}>
-              Load next 1000
+            ${plan.resume_delete ? html`
+              <button type="button" class="danger" onClick=${() => setConfirmOpen(true)}>${plan.settings && plan.settings.delete_permanently ? "Confirm remaining delete" : "Confirm remaining trash"}</button>
+            ` : null}
+            <button type="button" class="secondary" disabled=${batchRunning || Boolean(plan.auto && plan.auto.running) || !plan.next_batch_available || analyzed === 0} onClick=${loadNextBatch}>
+              Load next ${plan.settings ? plan.settings.batch_size : 1000}
             </button>
+            ${plan.auto && plan.auto.running ? html`
+              <button type="button" class="danger" onClick=${stopAuto}>Stop auto mode</button>
+            ` : html`
+              <button type="button" disabled=${!phoneConnected || batchRunning || analyzed === 0} onClick=${() => setAutoConfirmOpen(true)}>
+                Auto mode
+              </button>
+            `}
           </div>
         </section>
       ` : null}
 
+      ${plan && plan.settings ? html`
+        <details class="panel settings">
+          <summary>Cleanup settings</summary>
+          <div class="settings-grid">
+            <label>Photos per batch
+              <input type="number" min="50" max="5000" value=${plan.settings.batch_size}
+                onChange=${(event) => saveSettings({ ...plan.settings, batch_size: Number(event.target.value) })} />
+              <span>How many new photos to pull and score when you load the next batch.</span>
+            </label>
+            <label>How similar photos must be to group
+              <input type="number" min="1" max="24" value=${plan.settings.max_distance}
+                onChange=${(event) => saveSettings({ ...plan.settings, max_distance: Number(event.target.value) })} />
+              <span>Lower means only near-copies stay together. Higher groups more loosely similar shots. Default 8.</span>
+            </label>
+            <label>Maximum photos in one group
+              <input type="number" min="2" max="80" value=${plan.settings.max_group_size}
+                onChange=${(event) => saveSettings({ ...plan.settings, max_group_size: Number(event.target.value) })} />
+              <span>Larger groups are split into smaller sets so unlike photos are not reviewed together.</span>
+            </label>
+            <label>Blur sensitivity
+              <input type="number" min="10" max="200" value=${plan.settings.blur_threshold}
+                onChange=${(event) => saveSettings({ ...plan.settings, blur_threshold: Number(event.target.value) })} />
+              <span>Higher marks more photos as blurry. Default 60.</span>
+            </label>
+            <label>Seconds between burst shots
+              <input type="number" min="2" max="900" value=${plan.settings.burst_window_seconds}
+                onChange=${(event) => saveSettings({ ...plan.settings, burst_window_seconds: Number(event.target.value) })} />
+              <span>Photos taken within this many seconds can be grouped even if the framing changed.</span>
+            </label>
+            <label>Minimum score gap before auto-delete
+              <input type="number" min="0" max="50" step="0.5" value=${plan.settings.score_gap_min}
+                onChange=${(event) => saveSettings({ ...plan.settings, score_gap_min: Number(event.target.value) })} />
+              <span>A weaker copy is selected for trash only when its score is at least this far below the kept photo.</span>
+            </label>
+            <label class="check">
+              <input type="checkbox" checked=${plan.settings.always_delete_blurry}
+                onChange=${(event) => saveSettings({ ...plan.settings, always_delete_blurry: event.target.checked })} />
+              <span>
+                <strong>Always select blurry photos for trash</strong>
+                ${" "}Unique blurry photos are normally left for review. Turn this on to select them automatically. Favorites are still kept.
+              </span>
+            </label>
+            <label class="check">
+              <input type="checkbox" checked=${Boolean(plan.settings.delete_permanently)}
+                onChange=${(event) => saveSettings({ ...plan.settings, delete_permanently: event.target.checked })} />
+              <span>
+                <strong>Delete permanently instead of using Gallery trash</strong>
+                ${" "}Off by default. When this is on, confirmed photos are removed immediately and cannot be restored from the phone trash. Favorites are still kept.
+              </span>
+            </label>
+          </div>
+        </details>
+      ` : null}
+
       ${notice ? html`<p class="notice">${notice}</p>` : null}
 
-      ${showPhotos && plan ? html`
+      ${showPhotos && plan && batchRunning ? html`
+        <main class="batch-loading" aria-live="polite">
+          <p class="batch-loading-label">Processing the next batch. The previous photos are hidden until this batch is ready.</p>
+          <div class="skeleton-group">
+            <div class="skeleton-line"></div>
+            <div class="skeleton-shots">
+              <div class="skeleton-card"></div>
+              <div class="skeleton-card"></div>
+              <div class="skeleton-card"></div>
+              <div class="skeleton-card"></div>
+            </div>
+          </div>
+          <div class="skeleton-group">
+            <div class="skeleton-line"></div>
+            <div class="skeleton-shots">
+              <div class="skeleton-card"></div>
+              <div class="skeleton-card"></div>
+              <div class="skeleton-card"></div>
+            </div>
+          </div>
+        </main>
+      ` : showPhotos && plan ? html`
         <main>
           ${!plan.groups.length ? html`
             <p class="empty">${analyzed === 0
@@ -329,12 +518,12 @@ function App() {
             return html`
               <section class="group ${uncertain ? "uncertain" : ""}" key=${group.group_id}>
                 <div class="group-head">
-                  <h2>${group.size} similar photos</h2>
+                  <h2>Group ${group.group_id} · ${group.size} similar photos</h2>
                   ${uncertain ? html`<span class="look-closer">Look closer</span>` : null}
                 </div>
                 <div class="shots">
                   ${group.members.map((member) => {
-                    const klass = member.favorite ? "favorite" : member.selected ? "remove" : member.action === "review" ? "review" : "keep";
+                    const klass = member.favorite ? "favorite" : member.action === "delete" ? "remove" : member.action === "review" ? "review" : "keep";
                     return html`
                       <article class="shot ${klass}" key=${member.remote_path}>
                         <div class="shot-photo">
@@ -342,11 +531,17 @@ function App() {
                             src=${member.thumb}
                             alt=""
                             onClick=${() => openLightbox(group, member.remote_path)}
+                            onError=${(event) => {
+                              const img = event.currentTarget;
+                              if (img.dataset.fallback) return;
+                              img.dataset.fallback = "1";
+                              img.src = `/preview?path=${encodeURIComponent(member.remote_path)}`;
+                            }}
                           />
                           ${member.favorite ? html`<span class="heart" aria-label="Favorite">♥</span>` : null}
                         </div>
                         <div class="meta">
-                          <span class="badge ${klass}">${member.favorite ? "Favorite" : member.selected ? "Move" : member.action === "review" ? "Review" : "Keep"}</span>
+                          <span class="badge ${klass}">${member.favorite ? "Favorite" : member.action === "delete" ? "Move" : member.action === "review" ? "Review" : "Keep"}</span>
                           <span>Score ${member.score}</span>
                         </div>
                         <p class="reasons">${reasonLabel(member)}</p>
@@ -357,7 +552,7 @@ function App() {
                             disabled=${member.favorite}
                             onChange=${(event) => togglePhoto(member.remote_path, event.target.checked)}
                           />
-                          ${member.favorite ? "Kept as favorite" : "Move to trash"}
+                          ${member.favorite ? "Kept as favorite" : plan.settings && plan.settings.delete_permanently ? "Delete permanently" : "Move to trash"}
                         </label>
                       </article>
                     `;
@@ -370,7 +565,7 @@ function App() {
       ` : null}
     </div>
 
-    ${showPhotos && plan ? html`
+    ${showPhotos && plan && !batchRunning ? html`
       <footer class="dock">
         <div>
           <p>${plan.selected_count
@@ -379,22 +574,22 @@ function App() {
           ${plan.progress && (plan.progress.running || plan.progress.done) ? html`
             <div class="progress">
               <div class="track"><span style=${{ width: `${plan.progress.total ? Math.round((plan.progress.done / plan.progress.total) * 100) : 0}%` }}></span></div>
-              <p>${plan.progress.running ? `Moving ${plan.progress.done} / ${plan.progress.total}` : `Moved ${plan.progress.deleted.length} photos`}</p>
+              <p>${plan.progress.running ? `${plan.settings && plan.settings.delete_permanently ? "Deleting" : "Moving"} ${plan.progress.done} / ${plan.progress.total}${plan.progress.current ? ` · ${plan.progress.current}` : ""}` : `${plan.settings && plan.settings.delete_permanently ? "Deleted" : "Moved"} ${plan.progress.deleted.length} photos`}</p>
             </div>
           ` : null}
         </div>
         <button
           type="button"
           class="danger"
-          disabled=${plan.selected_count === 0 || Boolean(plan.progress && plan.progress.running) || batchRunning}
+          disabled=${plan.selected_count === 0 || Boolean(plan.progress && plan.progress.running) || batchRunning || Boolean(plan.auto && plan.auto.running)}
           onClick=${() => setConfirmOpen(true)}
         >
-          Move selected to trash
+          ${plan.settings && plan.settings.delete_permanently ? "Delete selected permanently" : "Move selected to trash"}
         </button>
       </footer>
     ` : null}
 
-    ${lightboxItem ? html`
+    ${lightboxItem && !batchRunning ? html`
       <div class="lightbox" onClick=${(event) => { if (event.target === event.currentTarget) setLightbox(null); }}>
         <button type="button" class="secondary close" onClick=${() => setLightbox(null)}>Close</button>
         <button type="button" class="nav" aria-label="Previous photo" onClick=${() => moveLightbox(-1)}>‹</button>
@@ -407,15 +602,35 @@ function App() {
       </div>
     ` : null}
 
+    ${autoConfirmOpen && plan ? html`
+      <div class="confirm-overlay" onClick=${(event) => { if (event.target === event.currentTarget) setAutoConfirmOpen(false); }}>
+        <dialog open>
+          <h2>Run auto mode?</h2>
+          <p>${plan.settings && plan.settings.delete_permanently
+            ? "This permanently deletes the recommended photos in the current batch, then keeps loading and cleaning later batches until this folder is done."
+            : "This trashes the recommended photos in the current batch, then keeps loading and cleaning later batches until this folder is done."}</p>
+          <p>Photos marked Review, favorites, and anything you would normally keep are left alone. You can stop auto mode while it runs.</p>
+          <div class="dialog-actions">
+            <button type="button" class="secondary" onClick=${() => setAutoConfirmOpen(false)}>Cancel</button>
+            <button type="button" class="danger" onClick=${startAuto}>Start auto mode</button>
+          </div>
+        </dialog>
+      </div>
+    ` : null}
+
     ${confirmOpen && plan ? html`
       <div class="confirm-overlay" onClick=${(event) => { if (event.target === event.currentTarget) setConfirmOpen(false); }}>
         <dialog open>
-          <h2>Move these photos to Gallery trash?</h2>
-          <p>${plan.selected_count} ${plan.selected_count === 1 ? "photo" : "photos"} selected, ${mb(plan.selected_bytes)}.</p>
-          <p>They go to the phone Gallery trash, where they can be restored for about 30 days.</p>
+          <h2>${plan.settings && plan.settings.delete_permanently ? "Permanently delete these photos?" : "Move these photos to Gallery trash?"}</h2>
+          <p>${plan.resume_delete
+            ? `Confirm again to finish the interrupted ${plan.settings && plan.settings.delete_permanently ? "delete" : "trash"}.`
+            : `${plan.selected_count} ${plan.selected_count === 1 ? "photo" : "photos"} selected, ${mb(plan.selected_bytes)}.`}</p>
+          <p>${plan.settings && plan.settings.delete_permanently
+            ? "They will be deleted immediately and cannot be restored from the phone trash."
+            : "They go to the phone Gallery trash, where they can be restored for about 30 days."}</p>
           <div class="dialog-actions">
             <button type="button" class="secondary" onClick=${() => setConfirmOpen(false)}>Cancel</button>
-            <button type="button" class="danger" onClick=${applyDeletes}>Move to trash</button>
+            <button type="button" class="danger" onClick=${applyDeletes}>${plan.settings && plan.settings.delete_permanently ? "Delete permanently" : "Move to trash"}</button>
           </div>
         </dialog>
       </div>

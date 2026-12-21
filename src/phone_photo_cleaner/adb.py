@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import queue
 import shlex
 import shutil
 import subprocess
 import tarfile
+import tempfile
+import threading
+import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Callable
 
 
 class AdbError(RuntimeError):
     pass
+
+
+MIN_TRASH_SDK = 30
 
 
 def adb_bin() -> str:
@@ -40,6 +48,88 @@ def run_adb(args: list[str], serial: str | None = None, timeout: int = 120) -> s
         err = (result.stderr or result.stdout or "").strip()
         raise AdbError(err or f"adb failed: {' '.join(cmd)}")
     return result.stdout
+
+
+def run_adb_stream(
+    args: list[str],
+    serial: str | None = None,
+    timeout: int = 120,
+    on_line: Callable[[str], None] | None = None,
+) -> str:
+    """Run adb and deliver stdout lines as they arrive."""
+    cmd = [adb_bin()]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(args)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    stdout_lines: list[str] = []
+    stderr_chunks: list[str] = []
+    lines: queue.Queue[str | None] = queue.Queue()
+
+    def read_stdout() -> None:
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    lines.put(line)
+        finally:
+            lines.put(None)
+
+    def read_stderr() -> None:
+        if proc.stderr is not None:
+            stderr_chunks.append(proc.stderr.read())
+
+    stdout_reader = threading.Thread(target=read_stdout, daemon=True)
+    stderr_reader = threading.Thread(target=read_stderr, daemon=True)
+    stdout_reader.start()
+    stderr_reader.start()
+    deadline = time.monotonic() + timeout
+    code = 1
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise AdbError(f"adb timed out: {' '.join(cmd)}")
+            try:
+                line = lines.get(timeout=min(remaining, 0.2))
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            stdout_lines.append(line)
+            if on_line:
+                on_line(line.rstrip("\r\n"))
+        wait_for = max(0.1, deadline - time.monotonic())
+        try:
+            code = proc.wait(timeout=wait_for)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise AdbError(f"adb timed out: {' '.join(cmd)}") from exc
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        raise
+    finally:
+        stdout_reader.join(timeout=5)
+        stderr_reader.join(timeout=5)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+    output = "".join(stdout_lines)
+    if code != 0:
+        err = ("".join(stderr_chunks) or output).strip()
+        raise AdbError(err or f"adb failed: {' '.join(cmd)}")
+    return output
 
 
 _DISPLAY_NAMES: dict[str, str] = {}
@@ -132,20 +222,70 @@ def require_device(serial: str | None = None) -> str:
     return devices[0]["serial"]
 
 
+def android_sdk(serial: str) -> int:
+    try:
+        return int(run_adb(["shell", "getprop", "ro.build.version.sdk"], serial=serial, timeout=8).strip())
+    except (AdbError, ValueError):
+        return 0
+
+
+def ensure_trash_supported(serial: str) -> None:
+    sdk = android_sdk(serial)
+    if sdk and sdk < MIN_TRASH_SDK:
+        raise AdbError(
+            f"Gallery trash needs Android 11 or newer. This phone reports API {sdk}."
+        )
+    output = run_adb(
+        [
+            "shell",
+            "content query --uri content://media/external/images/media "
+            "--projection _id:is_trashed",
+        ],
+        serial=serial,
+        timeout=30,
+    )
+    if "Error while accessing provider" in output or "Invalid column" in output:
+        raise AdbError(
+            "This phone does not support Gallery trash through MediaStore. "
+            "No photos were removed."
+        )
+
+
+def remote_dir_exists(serial: str, remote_dir: str) -> bool:
+    quoted = shlex.quote(remote_dir)
+    output = run_adb(
+        ["shell", f"if [ -d {quoted} ]; then echo yes; else echo no; fi"],
+        serial=serial,
+        timeout=30,
+    )
+    return output.strip() == "yes"
+
+
 def list_images(serial: str, remote_dirs: list[str]) -> list[dict[str, str | int]]:
     files: list[dict[str, str | int]] = []
     for remote_dir in remote_dirs:
-        # toybox find is available on modern Android; fall back to a simple ls if needed.
+        if not remote_dir_exists(serial, remote_dir):
+            continue
+        # printf avoids passing tens of thousands of paths to one stat call.
         cmd = (
             f"find '{remote_dir}' -type f "
             r"\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' "
             r"-o -iname '*.webp' -o -iname '*.heic' -o -iname '*.heif' \) "
-            r"-exec stat -c '%s %n' {} +"
+            r"-printf '%s %p\n'"
         )
         try:
             output = run_adb(["shell", cmd], serial=serial, timeout=300)
         except AdbError:
-            continue
+            fallback = (
+                f"find '{remote_dir}' -type f "
+                r"\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' "
+                r"-o -iname '*.webp' -o -iname '*.heic' -o -iname '*.heif' \) "
+                r"-exec stat -c '%s %n' {} \;"
+            )
+            try:
+                output = run_adb(["shell", fallback], serial=serial, timeout=300)
+            except AdbError as exc:
+                raise AdbError(f"Could not list photos in {remote_dir}: {exc}") from exc
         for line in output.splitlines():
             line = line.strip()
             if not line or " " not in line:
@@ -251,6 +391,120 @@ def pull_files_tar(
                     proc.stderr.close()
 
 
+PREVIEW_JAR = Path(__file__).with_name("preview-helper.jar")
+REMOTE_PREVIEW_JAR = "/data/local/tmp/ppc-preview-helper.jar"
+REMOTE_PREVIEW_LIST = "/data/local/tmp/ppc-preview-list.txt"
+REMOTE_PREVIEW_DIR = "/data/local/tmp/ppc-previews"
+PREVIEW_MAX_SIDE = 2048
+
+
+def remote_sha256(serial: str, remote_paths: list[str]) -> dict[str, str]:
+    """Hash original phone files without copying them to this computer."""
+    found: dict[str, str] = {}
+    for start in range(0, len(remote_paths), 40):
+        chunk = remote_paths[start : start + 40]
+        command = "sha256sum " + " ".join(shlex.quote(path) for path in chunk)
+        output = run_adb(["shell", command], serial=serial, timeout=120)
+        for line in output.splitlines():
+            digest, _, path = line.strip().partition(" ")
+            path = path.strip()
+            if len(digest) == 64 and path:
+                found[path] = digest
+                if path.startswith("/storage/emulated/0/"):
+                    found["/sdcard/" + path[len("/storage/emulated/0/") :]] = digest
+    return found
+
+
+def pull_phone_previews(
+    serial: str,
+    remote_paths: list[str],
+    destinations: dict[str, Path],
+    progress_cb=None,
+) -> list[str]:
+    """Create ~1024 px previews on the phone and pull only those small JPEGs."""
+    if not remote_paths:
+        return []
+    if not PREVIEW_JAR.exists():
+        return list(remote_paths)
+    items = media_items_for_paths(serial, remote_paths)
+    missing = [path for path in remote_paths if not items[path]]
+    if missing:
+        _scan_files(serial, missing)
+        items = media_items_for_paths(serial, remote_paths)
+
+    names: dict[str, str] = {}
+    lines: list[str] = []
+    for index, remote in enumerate(remote_paths, start=1):
+        rows = items.get(remote) or []
+        media_id = next((row.get("_id", "") for row in rows if row.get("_id")), "")
+        out_name = f"{index:04d}.jpg"
+        names[out_name] = remote
+        lines.append(f"{media_id}\t{storage_path(remote)}\t{out_name}")
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
+        handle.write("\n".join(lines) + "\n")
+        local_list = Path(handle.name)
+    failed: list[str] = []
+    try:
+        run_adb(["shell", f"rm -rf {REMOTE_PREVIEW_DIR} && mkdir -p {REMOTE_PREVIEW_DIR}"], serial=serial, timeout=30)
+        run_adb(["push", str(PREVIEW_JAR), REMOTE_PREVIEW_JAR], serial=serial, timeout=30)
+        run_adb(["push", str(local_list), REMOTE_PREVIEW_LIST], serial=serial, timeout=30)
+        output = run_adb(
+            [
+                "shell",
+                "app_process",
+                f"-Djava.class.path={REMOTE_PREVIEW_JAR}",
+                "/system/bin",
+                "phone_photo_cleaner.PreviewHelper",
+                REMOTE_PREVIEW_LIST,
+                REMOTE_PREVIEW_DIR,
+                str(PREVIEW_MAX_SIDE),
+            ],
+            serial=serial,
+            timeout=max(180, 30 + len(remote_paths)),
+        )
+    except AdbError:
+        return list(remote_paths)
+    finally:
+        local_list.unlink(missing_ok=True)
+
+    ready: list[str] = []
+    status = {}
+    for line in output.splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2:
+            status[parts[0]] = parts[1]
+    for out_name, remote in names.items():
+        if status.get(out_name) == "ok":
+            ready.append(remote)
+        else:
+            failed.append(remote)
+    if ready:
+        preview_destinations = {
+            f"{REMOTE_PREVIEW_DIR}/{out_name}": destinations[remote]
+            for out_name, remote in names.items()
+            if remote in ready
+        }
+        try:
+            pull_files_tar(
+                serial,
+                list(preview_destinations),
+                preview_destinations,
+                progress_cb=progress_cb,
+            )
+        except (AdbError, OSError, tarfile.TarError):
+            for remote_preview, destination in preview_destinations.items():
+                if destination.exists():
+                    continue
+                try:
+                    pull_file(serial, remote_preview, destination)
+                except AdbError:
+                    continue
+        failed.extend(remote for remote in ready if not destinations[remote].exists())
+    run_adb(["shell", f"rm -rf {REMOTE_PREVIEW_DIR}"], serial=serial, timeout=30)
+    return failed
+
+
 def remote_exists(serial: str, remote_path: str) -> bool:
     quoted = shlex.quote(remote_path)
     output = run_adb(
@@ -330,22 +584,24 @@ def media_items_for_paths(serial: str, remote_paths: list[str]) -> dict[str, lis
     found = {path: [] for path in remote_paths}
     if not remote_paths:
         return found
+    rows: list[dict[str, str]] = []
     names = sorted({Path(path).name.replace("'", "''") for path in remote_paths})
-    quoted = ",".join(f"'{name}'" for name in names)
-    # adb shell drops nested quotes unless the whole command is one argument.
-    output = run_adb(
-        [
-            "shell",
-            "content query --uri content://media/external/images/media "
-            "--projection _id:_data:_display_name "
-            f"--where \"_display_name IN ({quoted})\"",
-        ],
-        serial=serial,
-        timeout=60,
-    )
-    if "Error while accessing provider" in output:
-        raise AdbError(output.strip())
-    rows = _parse_media_rows(output)
+    for start in range(0, len(names), 80):
+        quoted = ",".join(f"'{name}'" for name in names[start : start + 80])
+        # adb shell drops nested quotes unless the whole command is one argument.
+        output = run_adb(
+            [
+                "shell",
+                "content query --uri content://media/external/images/media "
+                "--projection _id:_data:_display_name "
+                f"--where \"_display_name IN ({quoted})\"",
+            ],
+            serial=serial,
+            timeout=60,
+        )
+        if "Error while accessing provider" in output:
+            raise AdbError(output.strip())
+        rows.extend(_parse_media_rows(output))
     for path in remote_paths:
         found[path] = [row for row in rows if _matches_photo(path, row.get("_data", ""))]
     return found
@@ -366,66 +622,191 @@ def _scan_files(serial: str, remote_paths: list[str]) -> None:
     run_adb(["shell", command], serial=serial, timeout=60)
 
 
-def _trash_media_ids(serial: str, media_ids: list[str]) -> None:
+HELPER_JAR = Path(__file__).with_name("trash-helper.jar")
+REMOTE_HELPER = "/data/local/tmp/ppc-trash-helper.jar"
+REMOTE_IDS = "/data/local/tmp/ppc-trash-ids.txt"
+
+
+def _trash_with_helper(
+    serial: str,
+    media_ids: list[str],
+    on_id: Callable[[str], None] | None = None,
+    permanent: bool = False,
+) -> bool:
+    if not HELPER_JAR.exists() or not media_ids or permanent:
+        return False
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
+        handle.write("\n".join(media_ids) + "\n")
+        local_ids = Path(handle.name)
+    seen: set[str] = set()
+
+    def on_line(line: str) -> None:
+        media_id = line.split(" ", 1)[0].strip()
+        if media_id.isdigit() and media_id not in seen:
+            seen.add(media_id)
+            if on_id:
+                on_id(media_id)
+
+    try:
+        run_adb(["push", str(HELPER_JAR), REMOTE_HELPER], serial=serial, timeout=30)
+        run_adb(["push", str(local_ids), REMOTE_IDS], serial=serial, timeout=30)
+        output = run_adb_stream(
+            [
+                "shell",
+                "app_process",
+                f"-Djava.class.path={REMOTE_HELPER}",
+                "/system/bin",
+                "phone_photo_cleaner.TrashHelper",
+                REMOTE_IDS,
+            ],
+            serial=serial,
+            timeout=max(180, 30 + len(media_ids) * 2),
+            on_line=on_line,
+        )
+    except AdbError:
+        return False
+    finally:
+        local_ids.unlink(missing_ok=True)
+    if "Error" in output or "Exception" in output:
+        return False
+    return True
+
+
+def _trash_media_ids(
+    serial: str,
+    media_ids: list[str],
+    on_id: Callable[[str], None] | None = None,
+    permanent: bool = False,
+) -> None:
     ids = [media_id for media_id in media_ids if str(media_id).isdigit()]
+    if _trash_with_helper(serial, ids, on_id=on_id, permanent=permanent):
+        return
     for start in range(0, len(ids), TRASH_PARALLEL):
         chunk = ids[start : start + TRASH_PARALLEL]
-        command = " ".join(
-            f"content update --uri content://media/external/file/{media_id} --bind is_trashed:i:1 &"
-            for media_id in chunk
-        )
+        if permanent:
+            command = " ".join(
+                f"content delete --uri content://media/external/file/{media_id} &" for media_id in chunk
+            )
+        else:
+            command = " ".join(
+                f"content update --uri content://media/external/file/{media_id} --bind is_trashed:i:1 &"
+                for media_id in chunk
+            )
         output = run_adb(["shell", command + " wait"], serial=serial, timeout=60)
         if "Error while accessing provider" in output:
             raise AdbError(output.strip())
+        if on_id:
+            for media_id in chunk:
+                on_id(media_id)
+
+
+def _remove_leftover_files(serial: str, remote_paths: list[str]) -> None:
+    if not remote_paths:
+        return
+    for start in range(0, len(remote_paths), 40):
+        chunk = remote_paths[start : start + 40]
+        parts = []
+        for path in chunk:
+            quoted = shlex.quote(path)
+            parent = shlex.quote(str(Path(path).parent))
+            name = shlex.quote(Path(path).name)
+            parts.append(f"rm -f {quoted}")
+            parts.append(
+                f"for trashed in {parent}/.trashed-*-{name}; do "
+                f"[ -e \"$trashed\" ] && rm -f \"$trashed\"; done"
+            )
+        run_adb(["shell", "; ".join(parts)], serial=serial, timeout=60)
 
 
 def remaining_paths(serial: str, remote_paths: list[str]) -> list[str]:
     if not remote_paths:
         return []
-    command = "; ".join(
-        f"if [ -f {shlex.quote(path)} ]; then echo {shlex.quote(path)}; fi" for path in remote_paths
-    )
-    output = run_adb(["shell", command], serial=serial, timeout=30)
-    return [line.strip() for line in output.splitlines() if line.strip()]
+    found: list[str] = []
+    for start in range(0, len(remote_paths), 80):
+        chunk = remote_paths[start : start + 80]
+        command = "; ".join(
+            f"if [ -f {shlex.quote(path)} ]; then echo {shlex.quote(path)}; fi" for path in chunk
+        )
+        output = run_adb(["shell", command], serial=serial, timeout=30)
+        found.extend(line.strip() for line in output.splitlines() if line.strip())
+    return found
 
 
-def trash_files(serial: str, remote_paths: list[str]) -> tuple[list[str], list[dict[str, str]]]:
-    """Move photos into Gallery trash in batches and confirm the original paths are gone."""
+def trash_files(
+    serial: str,
+    remote_paths: list[str],
+    on_progress: Callable[[int, int, str], None] | None = None,
+    permanent: bool = False,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Move photos into Gallery trash, or delete them permanently, then confirm they are gone."""
     deleted: list[str] = []
     errors: list[dict[str, str]] = []
+
+    def report(done: int, total: int, current: str = "") -> None:
+        if on_progress:
+            on_progress(done, total, current)
+
+    ensure_trash_supported(serial)
     favorites = list_favorite_paths(serial)
     remote_paths = [path for path in remote_paths if not (phone_paths(path) & favorites)]
-    for start in range(0, len(remote_paths), TRASH_BATCH):
-        chunk = remote_paths[start : start + TRASH_BATCH]
-        still_present = set(remaining_paths(serial, chunk))
-        for path in chunk:
-            if path not in still_present:
-                deleted.append(path)
-        chunk = [path for path in chunk if path in still_present]
-        if not chunk:
+    total = len(remote_paths)
+    report(0, total, "Checking photos")
+    still_present = set(remaining_paths(serial, remote_paths))
+    for path in remote_paths:
+        if path not in still_present:
+            deleted.append(path)
+            report(len(deleted), total, path)
+    pending = [path for path in remote_paths if path in still_present]
+    if not pending:
+        report(len(deleted), total, "")
+        return deleted, errors
+    report(len(deleted), total, "Looking up gallery")
+    items = media_items_for_paths(serial, pending)
+    missing = [path for path in pending if not items[path]]
+    if missing:
+        _scan_files(serial, missing)
+        items = media_items_for_paths(serial, pending)
+    ready: list[str] = []
+    media_ids: list[str] = []
+    id_to_paths: dict[str, list[str]] = defaultdict(list)
+    pending_ids: dict[str, set[str]] = {}
+    moved: set[str] = set(deleted)
+    for path in pending:
+        rows = items[path]
+        if not rows:
+            errors.append({"path": path, "error": f"{path} is not in the phone gallery index"})
             continue
-        items = media_items_for_paths(serial, chunk)
-        missing = [path for path in chunk if not items[path]]
-        if missing:
-            _scan_files(serial, missing)
-            items = media_items_for_paths(serial, chunk)
-        ready: list[str] = []
-        media_ids: list[str] = []
-        for path in chunk:
-            rows = items[path]
-            if not rows:
-                errors.append({"path": path, "error": f"{path} is not in the phone gallery index"})
+        ready.append(path)
+        ids = {row["_id"] for row in rows if row.get("_id")}
+        pending_ids[path] = set(ids)
+        for media_id in ids:
+            id_to_paths[media_id].append(path)
+            media_ids.append(media_id)
+
+    def on_id(media_id: str) -> None:
+        for path in id_to_paths.get(media_id, []):
+            leftover = pending_ids.get(path)
+            if leftover is None:
                 continue
-            ready.append(path)
-            media_ids.extend(row["_id"] for row in rows if row.get("_id"))
-        if media_ids:
-            _trash_media_ids(serial, media_ids)
-        still = set(remaining_paths(serial, ready))
-        for path in ready:
-            if path in still:
-                errors.append({"path": path, "error": f"{path} is still visible in its original folder"})
-            else:
-                deleted.append(path)
+            leftover.discard(media_id)
+            if not leftover and path not in moved:
+                moved.add(path)
+                report(len(moved), total, path)
+
+    if media_ids:
+        report(len(moved), total, "Deleting photos" if permanent else "Moving photos")
+        _trash_media_ids(serial, media_ids, on_id=on_id, permanent=permanent)
+    if permanent:
+        _remove_leftover_files(serial, ready)
+    report(len(moved), total, "Confirming delete" if permanent else "Confirming trash")
+    still = set(remaining_paths(serial, ready))
+    for path in ready:
+        if path in still:
+            action = "deleted" if permanent else "moved to trash"
+            errors.append({"path": path, "error": f"{path} is still visible in its original folder after being {action}"})
+        else:
+            deleted.append(path)
+    report(len(deleted), total, "")
     return deleted, errors
 
 

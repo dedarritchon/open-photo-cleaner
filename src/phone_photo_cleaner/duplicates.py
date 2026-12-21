@@ -430,6 +430,7 @@ def group_duplicates(
     max_distance: int = 8,
     burst_window_seconds: int = BURST_WINDOW_SECONDS,
     crop_max_distance: float = CROP_HASH_MAX_DISTANCE,
+    max_group_size: int = MAX_GROUP_SIZE,
     progress_cb=None,
 ) -> list[list[dict]]:
     """Group exact copies, near-duplicates, and similar burst shots.
@@ -439,8 +440,6 @@ def group_duplicates(
     taken close together are also compared with a crop-resistant hash.
     Crop hashes are computed only for those time-near candidates.
     """
-    parent = list(range(len(items)))
-
     def find(i: int) -> int:
         while parent[i] != i:
             parent[i] = parent[parent[i]]
@@ -455,6 +454,18 @@ def group_duplicates(
     def report(done: int, total: int) -> None:
         if progress_cb:
             progress_cb(done, total)
+
+    unique: list[dict] = []
+    seen_paths: set[str] = set()
+    for item in items:
+        path = str(item.get("remote_path") or item.get("local_path") or item.get("id") or "")
+        if path and path in seen_paths:
+            continue
+        if path:
+            seen_paths.add(path)
+        unique.append(item)
+    items = unique
+    parent = list(range(len(items)))
 
     by_sha: dict[str, list[int]] = defaultdict(list)
     for idx, item in enumerate(items):
@@ -535,7 +546,7 @@ def group_duplicates(
                     signatures[key] = ensure_framing(item)
         for framed in split_group_by_framing(group, signatures):
             for scene in split_group_by_scene(framed):
-                split_groups.extend(split_large_group(scene))
+                split_groups.extend(split_large_group(scene, max_size=max_group_size))
     for item in items:
         item.pop("_framing", None)
         item.pop("_hist", None)

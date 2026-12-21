@@ -91,3 +91,24 @@ def test_favorite_photo_is_kept_even_when_it_scores_lower(tmp_path: Path):
     assert favorite["action"] == "keep"
     assert favorite["reasons"] == ["favorite"]
     assert plan["delete_candidates"] == []
+
+
+def test_always_delete_blurry_marks_a_unique_blurry_photo(tmp_path: Path):
+    blurry_path = tmp_path / "blurry.jpg"
+    sharp = np.zeros((240, 240, 3), dtype=np.uint8)
+    sharp[40:200, 40:200] = 255
+    blurry = cv2.GaussianBlur(sharp, (31, 31), 0)
+    _write_image(blurry_path, blurry)
+    quality = score_image(blurry_path, blur_threshold=60)
+    photo = {
+        "remote_path": "/sdcard/DCIM/Camera/blurry.jpg",
+        "local_path": str(blurry_path),
+        "size": 1800,
+        "sha256": "blurry",
+        "phash": "bbbbbbbbbbbbbbbb",
+        "quality": quality.to_dict(),
+    }
+    kept = build_plan([photo], settings={"always_delete_blurry": False})
+    deleted = build_plan([photo], settings={"always_delete_blurry": True})
+    assert kept["groups"][0]["members"][0]["action"] == "review"
+    assert deleted["groups"][0]["members"][0]["action"] == "delete"

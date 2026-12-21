@@ -7,12 +7,13 @@ from pathlib import Path
 
 from datetime import timedelta
 
-from phone_photo_cleaner.duplicates import BURST_WINDOW_SECONDS, capture_time, group_duplicates
+from phone_photo_cleaner.duplicates import BURST_WINDOW_SECONDS, capture_time, group_duplicates, hamming
 from phone_photo_cleaner.quality import keeper_score
 
 
 SCORE_GAP_MIN = 5.0
 SCORE_GAP_RATIO = 0.05
+NEAR_COPY_DISTANCE = 8
 
 
 def keeper_quota(group_size: int) -> int:
@@ -24,18 +25,51 @@ def keeper_quota(group_size: int) -> int:
     return max(2, min(group_size - 1, round(group_size * 0.2)))
 
 
-def clear_score_gap(keeper_score: float, candidate_score: float) -> bool:
+def near_copy_of_kept(item: dict, kept: list[dict], max_distance: int = NEAR_COPY_DISTANCE) -> bool:
+    item_hash = item.get("phash")
+    if not item_hash:
+        return False
+    for keeper in kept:
+        keeper_hash = keeper.get("phash")
+        if keeper_hash and hamming(item_hash, keeper_hash) <= max_distance:
+            return True
+    return False
+
+
+def clear_score_gap(
+    keeper_score: float,
+    candidate_score: float,
+    gap_min: float = SCORE_GAP_MIN,
+    gap_ratio: float = SCORE_GAP_RATIO,
+) -> bool:
     """True when a candidate is clearly weaker than the lowest chosen keeper."""
     gap = keeper_score - candidate_score
-    return gap > SCORE_GAP_MIN and gap / max(abs(keeper_score), 1.0) > SCORE_GAP_RATIO
+    return gap > gap_min and gap / max(abs(keeper_score), 1.0) > gap_ratio
 
 
-def build_plan(analyzed: list[dict], max_distance: int = 8, progress_cb=None) -> dict:
-    groups = group_duplicates(analyzed, max_distance=max_distance, progress_cb=progress_cb)
-    return plan_from_groups(groups, photo_count=len(analyzed))
+def build_plan(
+    analyzed: list[dict],
+    max_distance: int = 8,
+    progress_cb=None,
+    settings: dict | None = None,
+) -> dict:
+    settings = settings or {}
+    groups = group_duplicates(
+        analyzed,
+        max_distance=int(settings.get("max_distance", max_distance)),
+        burst_window_seconds=int(settings.get("burst_window_seconds", BURST_WINDOW_SECONDS)),
+        max_group_size=int(settings.get("max_group_size", 20)),
+        progress_cb=progress_cb,
+    )
+    return plan_from_groups(groups, photo_count=len(analyzed), settings=settings)
 
 
-def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
+def plan_from_groups(groups: list[list[dict]], photo_count: int, settings: dict | None = None) -> dict:
+    settings = settings or {}
+    gap_min = float(settings.get("score_gap_min", SCORE_GAP_MIN))
+    gap_ratio = float(settings.get("score_gap_ratio", SCORE_GAP_RATIO))
+    near_copy_distance = int(settings.get("max_distance", NEAR_COPY_DISTANCE))
+    always_delete_blurry = bool(settings.get("always_delete_blurry", False))
     decisions = []
     delete_candidates = []
     keepers = []
@@ -47,6 +81,7 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
             reverse=True,
         )
         keep_count = keeper_quota(len(ranked))
+        original_size = len(ranked)
         kept_paths = {item["remote_path"] for item in ranked[:keep_count]}
         keeper = ranked[0]
         cutoff = keeper_score_from_item(ranked[keep_count - 1]) if ranked else 0.0
@@ -54,6 +89,7 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
         group_decision = {
             "group_id": group_id,
             "size": len(group),
+            "original_size": original_size,
             "keeper": keeper["remote_path"],
             "keepers": [item["remote_path"] for item in ranked[:keep_count]],
             "members": [],
@@ -63,9 +99,10 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
             action = "keep"
             if item["remote_path"] not in kept_paths:
                 score = keeper_score_from_item(item)
-                if clear_score_gap(cutoff, score):
+                near_copy = near_copy_of_kept(item, ranked[:keep_count], near_copy_distance)
+                if clear_score_gap(cutoff, score, gap_min, gap_ratio) or (near_copy and score < cutoff):
                     action = "delete"
-                    reasons.append("lower_quality_copy")
+                    reasons.append("near_copy" if near_copy and not clear_score_gap(cutoff, score, gap_min, gap_ratio) else "lower_quality_copy")
                 else:
                     action = "review"
                     reasons.append("score_too_close")
@@ -78,8 +115,10 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int) -> dict:
             if item["quality"]["face_count"] and item["quality"]["eyes_open_ratio"] < 1:
                 reasons.append("eyes_closed")
             if item["quality"]["blurry"] and len(group) == 1:
-                action = "review"
+                action = "delete" if always_delete_blurry else "review"
                 reasons.append("blurry_unique")
+            elif item["quality"]["blurry"] and always_delete_blurry and item["remote_path"] not in kept_paths:
+                action = "delete"
             if item.get("favorite"):
                 action = "keep"
                 reasons = ["favorite"]
@@ -161,18 +200,34 @@ def build_incremental_plan(
     previous_plan: dict | None,
     max_distance: int = 8,
     progress_cb=None,
+    settings: dict | None = None,
 ) -> dict:
     """Group a new batch against the previous batch edge, and keep older groups."""
+    settings = settings or {}
+    max_distance = int(settings.get("max_distance", max_distance))
     if not previous_photos or not previous_plan:
-        return build_plan(previous_photos + new_photos, max_distance=max_distance, progress_cb=progress_cb)
+        return build_plan(
+            previous_photos + new_photos,
+            max_distance=max_distance,
+            progress_cb=progress_cb,
+            settings=settings,
+        )
 
     seed = boundary_previous_paths(previous_photos, new_photos, previous_plan)
     previous_by_path = {photo["remote_path"]: photo for photo in previous_photos}
-    regroup = [previous_by_path[path] for path in seed if path in previous_by_path]
-    regroup.extend(new_photos)
+    new_by_path = {photo["remote_path"]: photo for photo in new_photos}
+    regroup = [previous_by_path[path] for path in seed if path in previous_by_path and path not in new_by_path]
+    regroup.extend(new_by_path.values())
     fresh = plan_from_groups(
-        group_duplicates(regroup, max_distance=max_distance, progress_cb=progress_cb),
+        group_duplicates(
+            regroup,
+            max_distance=max_distance,
+            burst_window_seconds=int(settings.get("burst_window_seconds", BURST_WINDOW_SECONDS)),
+            max_group_size=int(settings.get("max_group_size", 20)),
+            progress_cb=progress_cb,
+        ),
         photo_count=len(previous_photos) + len(new_photos),
+        settings=settings,
     )
 
     kept_groups = []
@@ -241,7 +296,7 @@ def write_markdown(path: Path, plan: dict) -> None:
         f"- Delete candidates: {plan['delete_count']}",
         f"- Reclaimable: {plan['reclaimable_bytes'] / (1024 ** 2):.1f} MB",
         "",
-        "Nothing is deleted until `ppc delete --apply --yes` is run.",
+        "Nothing is deleted until `opc delete --apply --yes` is run.",
         "",
     ]
     for group in plan["groups"]:

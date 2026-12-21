@@ -7,6 +7,20 @@ from phone_photo_cleaner.duplicates import group_duplicates, hamming
 from phone_photo_cleaner.report import build_incremental_plan, build_plan, keeper_quota
 
 
+def test_duplicate_paths_are_grouped_once():
+    items = [
+        {"id": "a", "sha256": "aaa", "phash": "ffffffffffffffff", "remote_path": "/sdcard/DCIM/Camera/a.jpg"},
+        {"id": "a2", "sha256": "aaa", "phash": "ffffffffffffffff", "remote_path": "/sdcard/DCIM/Camera/a.jpg"},
+        {"id": "b", "sha256": "bbb", "phash": "fffffffffffffffe", "remote_path": "/sdcard/DCIM/Camera/b.jpg"},
+    ]
+    groups = group_duplicates(items, max_distance=8)
+    assert len(groups) == 1
+    assert sorted(item["remote_path"] for item in groups[0]) == [
+        "/sdcard/DCIM/Camera/a.jpg",
+        "/sdcard/DCIM/Camera/b.jpg",
+    ]
+
+
 def test_exact_and_near_duplicates_group_together():
     items = [
         {"id": "a", "sha256": "aaa", "phash": "ffffffffffffffff"},
@@ -215,6 +229,38 @@ def test_keeper_quota_scales_with_group_size():
     assert keeper_quota(44) == 9
 
 
+def test_keeper_quota_uses_the_original_group_size():
+    photos = []
+    for index in range(6):
+        photos.append(
+            {
+                "remote_path": f"/sdcard/DCIM/Camera/keep_{index}.jpg",
+                "local_path": "",
+                "size": 1000,
+                "sha256": f"sha-{index}",
+                "phash": "aaaaaaaaaaaaaaaa",
+                "quality": {
+                    "path": f"keep_{index}.jpg",
+                    "width": 100,
+                    "height": 100,
+                    "sharpness": 40 + index * 20,
+                    "face_count": 0,
+                    "eyes_open_ratio": 1.0,
+                    "face_sharpness": 0.0,
+                    "blurry": False,
+                    "faces": [],
+                },
+            }
+        )
+    original = build_plan(photos, max_distance=8)
+    remaining = photos[:2]
+    rebuilt_from_remaining = build_plan(remaining, max_distance=8)
+    assert original["groups"][0]["original_size"] == 6
+    assert keeper_quota(6) == 2
+    assert sum(1 for member in original["groups"][0]["members"] if member["action"] == "keep") == 2
+    assert sum(1 for member in rebuilt_from_remaining["groups"][0]["members"] if member["action"] == "keep") == 1
+
+
 def test_large_group_keeps_more_than_one_photo():
     photos = []
     for index in range(10):
@@ -271,9 +317,39 @@ def test_close_scores_are_not_marked_for_deletion():
     plan = build_plan(photos, max_distance=8)
     actions = {member["remote_path"]: member["action"] for member in plan["groups"][0]["members"]}
     assert actions["/sdcard/DCIM/Camera/close_0.jpg"] == "keep"
-    assert actions["/sdcard/DCIM/Camera/close_1.jpg"] == "review"
+    assert actions["/sdcard/DCIM/Camera/close_1.jpg"] == "delete"
     assert actions["/sdcard/DCIM/Camera/close_2.jpg"] == "delete"
-    assert plan["delete_count"] == 1
+    assert plan["delete_count"] == 2
+
+
+def test_close_scores_are_deleted_when_photos_are_near_copies():
+    photos = []
+    for index, (sharpness, phash) in enumerate(((120, "aaaaaaaaaaaaaaaa"), (118, "aaaaaaaaaaaa00ff"))):
+        photos.append(
+            {
+                "remote_path": f"/sdcard/DCIM/Camera/loose_{index}.jpg",
+                "local_path": "",
+                "size": 1000,
+                "sha256": f"loose-{index}",
+                "phash": phash,
+                "quality": {
+                    "path": f"loose_{index}.jpg",
+                    "width": 100,
+                    "height": 100,
+                    "sharpness": sharpness,
+                    "face_count": 0,
+                    "eyes_open_ratio": 1.0,
+                    "face_sharpness": 0.0,
+                    "blurry": False,
+                    "faces": [],
+                },
+            }
+        )
+    plan = build_plan(photos, max_distance=8)
+    actions = {member["remote_path"]: member["action"] for member in plan["groups"][0]["members"]}
+    assert actions["/sdcard/DCIM/Camera/loose_0.jpg"] == "keep"
+    assert actions["/sdcard/DCIM/Camera/loose_1.jpg"] == "delete"
+    assert plan["groups"][0]["members"][1]["reasons"] == ["near_copy"]
 
 
 def _photo(name: str, sha: str, phash: str, sharpness: float = 120) -> dict:
