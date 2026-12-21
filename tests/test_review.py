@@ -25,6 +25,27 @@ def test_missing_inventory_still_allows_the_next_batch(tmp_path: Path, monkeypat
     assert state.payload()["next_batch_available"] is True
 
 
+def test_pull_card_serves_only_a_recently_pulled_preview(tmp_path: Path):
+    state = ReviewState(tmp_path)
+    preview_dir = tmp_path / "previews"
+    preview_dir.mkdir(exist_ok=True)
+    preview = preview_dir / "IMG_1.jpg"
+    preview.write_bytes(b"jpeg")
+    state.batch["pulled"] = [{"name": "IMG_1.jpg", "stamp": 1}]
+    assert state.pull_card_path("IMG_1.jpg") == preview
+    state.batch["live"] = {"name": "IMG_1.jpg"}
+    state.batch["pulled"] = [item for item in state.batch["pulled"] if item["name"] != "IMG_1.jpg"]
+    assert state.batch["pulled"] == []
+    state.current_batch = {"/sdcard/DCIM/Camera/IMG_1.jpg"}
+    assert state.pull_card_path("IMG_1.jpg") == preview
+    try:
+        state.pull_card_path("other.jpg")
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("unknown pull card should be rejected")
+
+
 def test_scan_paths_accept_only_one_folder(tmp_path: Path):
     state = ReviewState(tmp_path)
     assert state.set_scan_paths(["/sdcard/DCIM/Camera"]) == ["/sdcard/DCIM/Camera"]
@@ -75,6 +96,28 @@ def test_recommended_deletes_skip_review_and_favorites(tmp_path: Path, monkeypat
     )
     state = ReviewState(tmp_path, serial="abc")
     assert state.recommended_deletes() == ["/sdcard/DCIM/Camera/drop.jpg"]
+
+
+def test_review_reconnects_the_saved_phone_without_a_click(tmp_path: Path, monkeypatch):
+    present = {"value": False}
+
+    def snapshot(serial=None):
+        devices = [{"serial": "abc", "state": "device", "model": "Phone"}] if present["value"] else []
+        return {
+            "connected": bool(present["value"] and (serial in (None, "abc"))),
+            "serial": serial or "abc",
+            "devices": devices,
+            "error": "",
+        }
+
+    monkeypatch.setattr("phone_photo_cleaner.review.device_snapshot", snapshot)
+    (tmp_path / "device.json").write_text(json.dumps({"serial": "abc"}), encoding="utf-8")
+    state = ReviewState(tmp_path, serial="abc")
+    assert state.device_status()["connected"] is False
+    present["value"] = True
+    status = state.device_status()
+    assert status["connected"] is True
+    assert status["serial"] == "abc"
 
 
 def test_review_opens_without_prior_analysis(tmp_path: Path):

@@ -1,5 +1,5 @@
 import { h, render } from "preact";
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import htm from "htm";
 
 const html = htm.bind(h);
@@ -28,20 +28,27 @@ function groupNeedsReview(group) {
   return gap <= 5 || gap / Math.max(Math.abs(cutoff), 1) <= 0.05;
 }
 
+const REASON_LABELS = {
+  best_in_group: "Best shot in this group",
+  kept_for_group_size: "Kept because the group is large",
+  lower_quality_copy: "Weaker copy",
+  near_copy: "Nearly identical, lower score",
+  blurry: "Looks blurry",
+  eyes_closed: "Eyes look closed",
+  blurry_unique: "Only copy, but looks blurry",
+  last_remaining_in_group: "Last photo left in this group",
+  score_too_close: "Score is too close to the kept photos",
+  favorite: "Favorite on the phone",
+};
+
+function detailReasons(member) {
+  const decisions = (member.reasons || []).map((reason) => REASON_LABELS[reason] || reason);
+  const scored = member.score_reasons || [];
+  return [...decisions, ...scored];
+}
+
 function reasonLabel(member) {
-  const labels = {
-    best_in_group: "Best shot in this group",
-    kept_for_group_size: "Kept because the group is large",
-    lower_quality_copy: "Weaker copy",
-    near_copy: "Nearly identical, lower score",
-    blurry: "Looks blurry",
-    eyes_closed: "Eyes look closed",
-    blurry_unique: "Only copy, but looks blurry",
-    last_remaining_in_group: "Last photo left in this group",
-    score_too_close: "Score is too close to the kept photos",
-    favorite: "Favorite on the phone",
-  };
-  const text = member.reasons.map((reason) => labels[reason] || reason).join(" · ");
+  const text = member.reasons.map((reason) => REASON_LABELS[reason] || reason).join(" · ");
   return member.current_batch ? text || "Kept" : `${text || "Kept"} · earlier batch`;
 }
 
@@ -81,6 +88,9 @@ function App() {
   const [lightbox, setLightbox] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [autoConfirmOpen, setAutoConfirmOpen] = useState(false);
+  const [flight, setFlight] = useState(null);
+  const seenLive = useRef("");
+  const seenPulled = useRef([]);
 
   const phoneConnected = Boolean(device && device.connected);
   const showPhotos = Boolean(plan && plan.show_photos !== false && phoneConnected);
@@ -171,12 +181,27 @@ function App() {
     return () => document.removeEventListener("keydown", onKey);
   }, [lightbox]);
 
+  useEffect(() => {
+    const liveName = plan && plan.batch && plan.batch.live ? plan.batch.live.name : "";
+    const pulled = (plan && plan.batch && plan.batch.pulled) || [];
+    if (liveName && liveName !== seenLive.current) {
+      const card = seenPulled.current.find((item) => item.name === liveName) || { name: liveName, stamp: Date.now() };
+      seenLive.current = liveName;
+      setFlight(card);
+      const timer = setTimeout(() => setFlight(null), 520);
+      seenPulled.current = pulled;
+      return () => clearTimeout(timer);
+    }
+    seenPulled.current = pulled;
+  }, [plan && plan.batch && plan.batch.live && plan.batch.live.stamp, plan && plan.batch && plan.batch.pulled]);
+
   function openLightbox(group, path) {
     const items = group.members.map((member) => ({
       path: member.remote_path,
-      preview: `/preview?path=${encodeURIComponent(member.remote_path)}`,
+      preview: `/preview-score?path=${encodeURIComponent(member.remote_path)}`,
       copy: `${member.favorite ? "Favorite" : member.selected ? "Move" : "Keep"} · score ${member.score}`,
       favorite: Boolean(member.favorite),
+      reasons: detailReasons(member),
     }));
     setLightbox({
       items,
@@ -201,21 +226,6 @@ function App() {
       body: JSON.stringify({ path, selected }),
     });
     setPlan(await response.json());
-  }
-
-  async function connectDevice(serial) {
-    const response = await fetch("/api/device/connect", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ serial }),
-    });
-    const next = await response.json();
-    if (!response.ok) {
-      setNotice(next.error || "Could not connect that device");
-      return;
-    }
-    setDevice(next);
-    await loadPlan();
   }
 
   async function saveFolders(paths) {
@@ -322,12 +332,12 @@ function App() {
     }
     if (!(device.devices || []).length) {
       return device.paused
-        ? "Phone disconnected. Plug it in and connect it to continue from where it left off."
-        : "Phone disconnected. Plug it in, then choose the device to continue.";
+        ? "Phone disconnected. Plug it in to continue from where it left off."
+        : "Phone disconnected. Plug it in to continue.";
     }
     return device.paused
-      ? "Choose the device and connect it to resume processing."
-      : "Connect a phone to see its photo review.";
+      ? "Waiting for the phone to reconnect…"
+      : "Waiting for the phone…";
   }, [device, phoneConnected, plan]);
 
   const lightboxItem = lightbox ? lightbox.items[lightbox.index] : null;
@@ -355,19 +365,6 @@ function App() {
       <section class="panel ${phoneConnected ? "" : "offline"}">
         <div>
           <p>${deviceCopy}</p>
-          ${!phoneConnected && device && device.devices ? html`
-            <div class="device-list">
-              ${device.devices.map((item) => html`
-                <button
-                  type="button"
-                  disabled=${item.state !== "device"}
-                  onClick=${() => connectDevice(item.serial)}
-                >
-                  Connect ${item.display_name || item.model || item.serial}
-                </button>
-              `)}
-            </div>
-          ` : null}
         </div>
       </section>
 
@@ -489,23 +486,43 @@ function App() {
       ${showPhotos && plan && batchRunning ? html`
         <main class="batch-loading" aria-live="polite">
           <p class="batch-loading-label">Processing the next batch. The previous photos are hidden until this batch is ready.</p>
-          <div class="skeleton-group">
-            <div class="skeleton-line"></div>
-            <div class="skeleton-shots">
-              <div class="skeleton-card"></div>
-              <div class="skeleton-card"></div>
-              <div class="skeleton-card"></div>
-              <div class="skeleton-card"></div>
-            </div>
-          </div>
-          <div class="skeleton-group">
-            <div class="skeleton-line"></div>
-            <div class="skeleton-shots">
-              <div class="skeleton-card"></div>
-              <div class="skeleton-card"></div>
-              <div class="skeleton-card"></div>
-            </div>
-          </div>
+          ${(() => {
+            const pulled = (plan.batch && plan.batch.pulled) || [];
+            const scoring = plan.batch && plan.batch.stage === "scoring";
+            const visible = pulled.slice(0, 18);
+            const cards = flight && !visible.some((card) => card.name === flight.name) ? [flight, ...visible] : visible;
+            if (!cards.length) return null;
+            return html`
+            <p class="pull-stack-label">${scoring ? "Scoring takes the next photo from this stack" : "Pulled photos stack up here"} · ${pulled.length} waiting</p>
+            <section class="pull-stack" aria-label="Photos waiting to be scored">
+              ${cards.slice(0, 18).map((card, index) => html`
+                <img
+                  key=${card.name}
+                  class=${flight && card.name === flight.name ? "departing" : ""}
+                  src=${`/pull-card?name=${encodeURIComponent(card.name)}&t=${card.stamp}`}
+                  alt=""
+                  onError=${(event) => { event.currentTarget.style.visibility = "hidden"; }}
+                  style=${{
+                    left: `${16 + index * 14}px`,
+                    transform: `rotate(${(index - 6) * 1.1}deg)`,
+                    zIndex: flight && card.name === flight.name ? 30 : index + 1,
+                  }}
+                />
+              `)}
+            </section>
+            `;
+          })()}
+          ${plan.batch && plan.batch.live ? html`
+            <section class="live-score">
+              <img class=${flight ? "arriving" : ""} src=${`/live-score?t=${plan.batch.live.stamp}`} alt="" />
+              <div>
+                <p class="live-score-name">${plan.batch.live.name}</p>
+                <p>Focus score ${plan.batch.live.sharpness}</p>
+                <p>${plan.batch.live.face_count ? `${plan.batch.live.face_count} face${plan.batch.live.face_count === 1 ? "" : "s"} · eyes open ${Math.round(plan.batch.live.eyes_open_ratio * 100)}%` : "No face detected"}</p>
+                <p class=${plan.batch.live.blurry ? "live-score-warn" : ""}>${plan.batch.live.blurry ? "Looks unfocused. Soft areas on the face are painted red." : "Focus looks usable. Green boxes mark a detected face."}</p>
+              </div>
+            </section>
+          ` : html`<p class="batch-loading-label">Waiting for the first scored photo.</p>`}
         </main>
       ` : showPhotos && plan ? html`
         <main>
@@ -593,9 +610,19 @@ function App() {
       <div class="lightbox" onClick=${(event) => { if (event.target === event.currentTarget) setLightbox(null); }}>
         <button type="button" class="secondary close" onClick=${() => setLightbox(null)}>Close</button>
         <button type="button" class="nav" aria-label="Previous photo" onClick=${() => moveLightbox(-1)}>‹</button>
-        <div class="lightbox-photo">
-          <img src=${lightboxItem.preview} alt="" />
-          ${lightboxItem.favorite ? html`<span class="heart" aria-label="Favorite">♥</span>` : null}
+        <div class="lightbox-body">
+          <div class="lightbox-photo">
+            <img src=${lightboxItem.preview} alt="" onError=${(event) => {
+              const img = event.currentTarget;
+              if (img.dataset.fallback) return;
+              img.dataset.fallback = "1";
+              img.src = `/preview?path=${encodeURIComponent(lightboxItem.path)}`;
+            }} />
+            ${lightboxItem.favorite ? html`<span class="heart" aria-label="Favorite">♥</span>` : null}
+          </div>
+          <ul class="lightbox-reasons">
+            ${(lightboxItem.reasons || []).map((reason) => html`<li>${reason}</li>`)}
+          </ul>
         </div>
         <button type="button" class="nav" aria-label="Next photo" onClick=${() => moveLightbox(1)}>›</button>
         <p>${lightbox.index + 1} / ${lightbox.items.length} · ${lightboxItem.copy}</p>

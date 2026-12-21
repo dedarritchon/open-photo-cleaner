@@ -33,7 +33,18 @@ ppc = "phone_photo_cleaner.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-phone_photo_cleaner = ["web/*", "web/vendor/*", "web/fonts/*", "trash-helper.jar", "preview-helper.jar"]
+phone_photo_cleaner = [
+  "web/*",
+  "web/vendor/*",
+  "web/fonts/*",
+  "trash-helper.jar",
+  "preview-helper.jar",
+  "face_landmarker.task",
+  "haarcascade_frontalcatface_extended.xml",
+  "haarcascade_frontalface_default.xml",
+  "haarcascade_eye.xml",
+  "object_detection_nanodet_2022nov_int8.onnx",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

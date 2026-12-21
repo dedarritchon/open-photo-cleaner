@@ -21,8 +21,8 @@ from phone_photo_cleaner.adb import (
     phone_paths,
     require_device,
 )
-from phone_photo_cleaner.quality import FaceModelError, ensure_face_model
-from phone_photo_cleaner.pipeline import analyze_files
+from phone_photo_cleaner.quality import SCORE_VERSION, FaceModelError, ensure_face_model
+from phone_photo_cleaner.pipeline import analyze_files, rescore_stale_photos
 from phone_photo_cleaner.report import build_incremental_plan, build_plan, write_json, write_markdown
 from phone_photo_cleaner.review import serve
 
@@ -110,9 +110,20 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if analysis_path.exists():
         previous = json.loads(analysis_path.read_text(encoding="utf-8"))
         analyzed = list(previous.get("photos") or [])
-        done = {item["remote_path"] for item in analyzed}
+        rescored = rescore_stale_photos(analyzed, blur_threshold=args.blur_threshold)
+        done = set()
+        for item in analyzed:
+            version = int((item.get("quality") or {}).get("score_version") or 0)
+            preview = Path(item.get("preview_path") or "")
+            if version == SCORE_VERSION or not preview.exists():
+                done.add(item["remote_path"])
         files = [item for item in files if item["path"] not in done]
-        if (out_dir / "plan.json").exists() and analyzed:
+        if rescored:
+            plan = build_plan(analyzed, max_distance=args.max_distance)
+            write_json(analysis_path, {"serial": previous.get("serial"), "photos": analyzed})
+            write_json(out_dir / "plan.json", plan)
+            print(f"Rescored {rescored} photos with the current face checks")
+        elif (out_dir / "plan.json").exists() and analyzed:
             plan = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
         print(f"Resuming with {len(analyzed)} photos already analyzed, {len(files)} left")
     batch_size = 1000
@@ -411,6 +422,9 @@ def cmd_regroup(args: argparse.Namespace) -> int:
     analysis_path = Path(args.analysis) if args.analysis else out_dir / "analysis.json"
     analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
     photos = analysis["photos"]
+    rescored = rescore_stale_photos(photos)
+    if rescored:
+        print(f"Rescored {rescored} photos with the current face checks")
     plan = build_plan(photos, max_distance=args.max_distance)
     write_json(analysis_path, analysis)
     write_json(out_dir / "plan.json", plan)

@@ -1,0 +1,21 @@
+Open Photo Cleaner includes third-party model files.
+
+face_landmarker.task
+  MediaPipe Face Landmarker, float16.
+  Copyright Google LLC.
+  Licensed under the Apache License, Version 2.0.
+  https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+  SHA-256: 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+
+haarcascade_frontalcatface_extended.xml
+haarcascade_frontalface_default.xml
+haarcascade_eye.xml
+  OpenCV Haar cascades.
+  Licensed under the Apache License, Version 2.0.
+  https://github.com/opencv/opencv/tree/master/data/haarcascades
+
+object_detection_nanodet_2022nov_int8.onnx
+  NanoDet-Plus dog and cat detector, int8.
+  Licensed under the Apache License, Version 2.0.
+  https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_nanodet
+  SHA-256: 8dd32b85f2d273e9047f1d6b59e0b2fd008b1076338107bb547ac28942cdf90b

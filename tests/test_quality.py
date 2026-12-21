@@ -3,7 +3,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from phone_photo_cleaner.quality import keeper_score, score_image
+from phone_photo_cleaner.pets import PET_MODEL, PetDetector
+from phone_photo_cleaner.quality import FaceScore, QualityScore, ensure_face_model, keeper_score, render_score_preview, score_image, score_reasons
 from phone_photo_cleaner.report import build_plan
 
 
@@ -58,6 +59,8 @@ def test_plan_keeps_sharper_copy(tmp_path: Path):
     assert plan["groups"][0]["keeper"].endswith("sharp.jpg")
     assert plan["delete_candidates"][0]["remote_path"].endswith("blurry.jpg")
     assert plan["groups"][0]["members"][0]["local_path"]
+    assert plan["groups"][0]["members"][0]["score_reasons"]
+    assert any(reason.startswith("Score ") for reason in plan["groups"][0]["members"][0]["score_reasons"])
 
 
 def test_favorite_photo_is_kept_even_when_it_scores_lower(tmp_path: Path):
@@ -112,3 +115,81 @@ def test_always_delete_blurry_marks_a_unique_blurry_photo(tmp_path: Path):
     deleted = build_plan([photo], settings={"always_delete_blurry": True})
     assert kept["groups"][0]["members"][0]["action"] == "review"
     assert deleted["groups"][0]["members"][0]["action"] == "delete"
+
+
+def test_bundled_face_model_is_available_without_a_download():
+    model = ensure_face_model()
+    assert model.exists()
+    assert model.stat().st_size > 1_000_000
+    assert PET_MODEL.exists()
+    assert 500_000 < PET_MODEL.stat().st_size < 2_000_000
+
+
+def test_pet_detector_ignores_a_blank_frame():
+    detector = PetDetector()
+    blank = np.full((240, 320, 3), 180, dtype=np.uint8)
+    assert detector.detect(blank) == []
+
+
+def test_score_reasons_explain_a_detected_face():
+    quality = QualityScore(
+        path="face.jpg",
+        width=800,
+        height=1000,
+        sharpness=70.0,
+        face_count=1,
+        eyes_open_ratio=1.0,
+        face_sharpness=90.0,
+        blurry=False,
+        faces=[FaceScore(ear=0.3, eyes_open=True, sharpness=90.0, kind="animal")],
+    )
+    reasons = score_reasons(quality, 7_000_000)
+    assert any("animal face" in reason for reason in reasons)
+    assert any(reason.startswith("Face sharpness") for reason in reasons)
+    assert any(reason == "Sharp enough" for reason in reasons)
+
+
+def test_facing_animal_face_beats_a_sharper_profile():
+    profile = QualityScore(
+        path="profile.jpg",
+        width=800,
+        height=1000,
+        sharpness=180.0,
+        face_count=0,
+        eyes_open_ratio=1.0,
+        face_sharpness=0.0,
+        blurry=False,
+        faces=[],
+    )
+    frontal = QualityScore(
+        path="frontal.jpg",
+        width=800,
+        height=1000,
+        sharpness=70.0,
+        face_count=1,
+        eyes_open_ratio=1.0,
+        face_sharpness=90.0,
+        blurry=False,
+        faces=[],
+    )
+    assert keeper_score(frontal, 7_000_000) > keeper_score(profile, 7_800_000)
+
+
+def test_live_score_preview_marks_a_soft_face_in_red():
+    image = np.zeros((128, 128, 3), dtype=np.uint8)
+    image[32:96, 32:96] = 40
+    quality = QualityScore(
+        path="face.jpg",
+        width=128,
+        height=128,
+        sharpness=8.0,
+        face_count=1,
+        eyes_open_ratio=1.0,
+        face_sharpness=8.0,
+        blurry=True,
+        faces=[FaceScore(ear=0.3, eyes_open=True, sharpness=8.0, x=32, y=32, w=64, h=64)],
+    )
+    rendered = render_score_preview(image, quality, blur_threshold=60)
+    face_pixel = rendered[48, 48]
+    assert int(face_pixel[2]) > int(image[48, 48][2])
+    assert rendered[32, 32][1] > 100

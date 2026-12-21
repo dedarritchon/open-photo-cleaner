@@ -9,7 +9,7 @@ The command is `opc`. The older `ppc` command still works.
 1. **Connect.** `opc start` waits for an authorized Android phone over ADB.
 2. **Inventory.** It lists photos in one folder at a time. The default is the camera roll.
 3. **Make previews on the phone.** A small on-device helper writes a JPEG whose long side is about 2048 px. The Mac then resizes that JPEG to a 1024 px review preview. If the phone cannot make a preview, the original file is pulled instead.
-4. **Score locally.** Each preview is checked for sharpness, faces, and open eyes with MediaPipe. Exact copies use SHA-256. Similar shots use perceptual hashes, framing, and capture time.
+4. **Score locally.** Each preview is checked for sharpness, faces, and open eyes. Human faces use the bundled MediaPipe model. If no human face is found, a bundled cat-face cascade looks for a frontal animal face and open eyes. If that misses, a 1 MB bundled detector finds dogs and cats and marks the head. Exact copies use SHA-256. Similar shots use perceptual hashes, framing, and capture time.
 5. **Group and propose keepers.** Near-duplicates and burst shots land in one group. The sharper faces, open eyes, and larger files are kept. Favorites stay. Close scores are marked Review.
 6. **Confirm.** The review page shows the groups. Confirmed photos move to Gallery trash, or are deleted immediately if permanent delete is on.
 7. **Resume.** Inventory, the current batch, scores, and an interrupted delete are saved. Reconnect the phone and continue from the last finished step.
@@ -39,7 +39,6 @@ Speed depends on the phone, the cable, photo size, and whether scores are alread
 - Python 3.10 or newer
 - Android platform tools (`adb`)
 - Android 11 or newer, with USB debugging
-- A network connection on the first scan, to download the face model once
 
 This tool does not support iPhone.
 
@@ -126,8 +125,8 @@ opc delete --apply --yes
 - Analysis, grouping, and the review page all run on this computer.
 - Photos and previews are not uploaded to any server.
 - The review page is served only on `127.0.0.1`.
-- The face model is downloaded once from the MediaPipe model host into `~/.cache/open-photo-cleaner/`. After that, scans do not need the network.
-- If that download fails, analysis stops instead of scoring photos without an eye check.
+- The human face model, the cat-face cascades, and the dog detector ship with the app. Scans do not download models.
+- If the bundled face model is missing, analysis stops instead of scoring photos without an eye check.
 
 ## Known limits
 

@@ -29,7 +29,7 @@ from phone_photo_cleaner.duplicates import (
     save_framing_signature,
     serialize_histogram,
 )
-from phone_photo_cleaner.quality import FaceAnalyzer, load_bgr, score_bgr
+from phone_photo_cleaner.quality import SCORE_VERSION, FaceAnalyzer, load_bgr, score_bgr
 
 PREVIEW_MAX_SIDE = 1024
 THUMB_MAX_SIDE = 480
@@ -82,6 +82,21 @@ def local_path_for(cache: Path, index: int, remote: str, size: int) -> Path:
     return local
 
 
+def rescore_stale_photos(photos: list[dict], blur_threshold: float = 60.0) -> int:
+    updated = 0
+    for photo in photos:
+        quality = photo.get("quality") or {}
+        if int(quality.get("score_version") or 0) == SCORE_VERSION:
+            continue
+        preview = Path(photo.get("preview_path") or "")
+        if not preview.exists():
+            continue
+        rescored = score_bgr(load_bgr(preview), path=str(preview), blur_threshold=blur_threshold)
+        photo["quality"] = rescored.to_dict()
+        updated += 1
+    return updated
+
+
 def load_score_cache(analysis_path: Path) -> dict[tuple[str, int], dict]:
     if not analysis_path.exists():
         return {}
@@ -93,7 +108,15 @@ def load_score_cache(analysis_path: Path) -> dict[tuple[str, int], dict]:
     for photo in payload.get("photos", []):
         remote = photo.get("remote_path")
         size = photo.get("size")
-        if remote and size is not None and photo.get("quality") and photo.get("phash") and photo.get("sha256"):
+        quality = photo.get("quality") or {}
+        if (
+            remote
+            and size is not None
+            and quality
+            and photo.get("phash")
+            and photo.get("sha256")
+            and int(quality.get("score_version") or 0) == SCORE_VERSION
+        ):
             cache[(remote, int(size))] = photo
     return cache
 
@@ -276,6 +299,8 @@ def analyze_files(
     progress_cb=None,
     thumbs_dir: Path | None = None,
     checkpoint_cb=None,
+    scored_cb=None,
+    pulled_cb=None,
 ) -> list[dict]:
     cache.mkdir(parents=True, exist_ok=True)
     preview_dir.mkdir(parents=True, exist_ok=True)
@@ -343,9 +368,11 @@ def analyze_files(
             return
         already = pulled
         preview_destinations = {job["remote_path"]: Path(job["preview_path"]) for job in missing}
+        preview_to_remote = {str(path): remote for remote, path in preview_destinations.items()}
 
         def on_pull(done: int, total: int, current: str) -> None:
-            report("pulling", already + done, max(len(missing_all), 1), current)
+            remote = preview_to_remote.get(current, current)
+            report("pulling", already + done, max(len(missing_all), 1), remote)
 
         failed = list(preview_destinations)
         try:
@@ -382,8 +409,13 @@ def analyze_files(
     scored = 0
     total_jobs = len(jobs)
     report("preparing", len(files), max(len(files), 1))
+    if pulled_cb:
+        for job in jobs:
+            if Path(job["preview_path"]).exists():
+                pulled_cb(job["remote_path"])
     if missing_all:
         report("pulling", 0, len(missing_all))
+        pull_missing(missing_all)
     else:
         report("pulling", 1, 1)
     if total_jobs:
@@ -397,7 +429,6 @@ def analyze_files(
     ) as analyze_pool:
         for start in range(0, len(jobs), WINDOW_SIZE):
             window = jobs[start : start + WINDOW_SIZE]
-            pull_missing([job for job in window if job["needs_pull"]])
             analyze_futures = [analyze_pool.submit(analyze_local, job) for job in window]
             for future in as_completed(analyze_futures):
                 try:
@@ -408,6 +439,8 @@ def analyze_files(
                     continue
                 analyzed.append(result)
                 scored += 1
+                if scored_cb:
+                    scored_cb(result)
                 report("scoring", scored, total_jobs, result["remote_path"])
                 done = len(reused) + scored
                 if done % 25 == 0 or done == len(files):

@@ -8,7 +8,7 @@ from pathlib import Path
 from datetime import timedelta
 
 from phone_photo_cleaner.duplicates import BURST_WINDOW_SECONDS, capture_time, group_duplicates, hamming
-from phone_photo_cleaner.quality import keeper_score
+from phone_photo_cleaner.quality import keeper_score, score_reasons
 
 
 SCORE_GAP_MIN = 5.0
@@ -132,6 +132,7 @@ def plan_from_groups(groups: list[list[dict]], photo_count: int, settings: dict 
                 "action": action,
                 "reasons": reasons,
                 "score": round(keeper_score_from_item(item), 2),
+                "score_reasons": score_reasons(item["quality"], item["size"]),
                 "sharpness": round(item["quality"]["sharpness"], 2),
                 "face_count": item["quality"]["face_count"],
                 "eyes_open_ratio": round(item["quality"]["eyes_open_ratio"], 2),
@@ -278,6 +279,7 @@ def keeper_score_from_item(item: dict) -> float:
         face_sharpness=q["face_sharpness"],
         blurry=q["blurry"],
         faces=faces,
+        score_version=int(q.get("score_version") or 0),
     )
     return keeper_score(quality, item["size"])
 

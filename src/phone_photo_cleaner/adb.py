@@ -485,12 +485,22 @@ def pull_phone_previews(
             for out_name, remote in names.items()
             if remote in ready
         }
+        phone_to_remote = {
+            f"{REMOTE_PREVIEW_DIR}/{out_name}": remote
+            for out_name, remote in names.items()
+            if remote in ready
+        }
+
+        def on_preview_pull(done: int, total: int, current: str) -> None:
+            if progress_cb:
+                progress_cb(done, total, phone_to_remote.get(current, current))
+
         try:
             pull_files_tar(
                 serial,
                 list(preview_destinations),
                 preview_destinations,
-                progress_cb=progress_cb,
+                progress_cb=on_preview_pull,
             )
         except (AdbError, OSError, tarfile.TarError):
             for remote_preview, destination in preview_destinations.items():

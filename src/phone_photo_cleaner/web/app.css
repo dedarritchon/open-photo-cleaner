@@ -242,6 +242,79 @@ button:disabled {
   gap: 16px;
 }
 
+.pull-stack {
+  position: relative;
+  height: 220px;
+  padding: 14px 14px 14px 28px;
+  background: var(--frame);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.pull-stack-label {
+  margin: 0;
+  color: var(--paper);
+  font-size: 13px;
+}
+
+.pull-stack img.departing {
+  animation: card-to-score 0.5s ease forwards;
+  z-index: 20;
+}
+
+.live-score img.arriving {
+  animation: score-arrive 0.5s ease;
+}
+
+@keyframes card-to-score {
+  0% { opacity: 1; }
+  100% { transform: translate(220px, 150px) rotate(0deg) scale(1.2); opacity: 0; }
+}
+
+@keyframes score-arrive {
+  0% { transform: translateY(-18px) scale(0.92); opacity: 0.15; }
+  100% { transform: none; opacity: 1; }
+}
+
+.pull-stack img {
+  position: absolute;
+  top: 18px;
+  width: 132px;
+  height: 176px;
+  object-fit: cover;
+  background: #0c1013;
+  border: 1px solid #3a4652;
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
+}
+
+.live-score {
+  display: grid;
+  grid-template-columns: minmax(180px, 280px) 1fr;
+  gap: 16px;
+  padding: 14px;
+  background: var(--frame);
+  border: 1px solid var(--line);
+}
+
+.live-score img {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: #0c1013;
+}
+
+.live-score p {
+  margin: 0 0 8px;
+}
+
+.live-score-name {
+  font-weight: 600;
+}
+
+.live-score-warn {
+  color: #f0a8a0;
+}
+
 .batch-loading-label {
   margin: 0;
   padding: 14px 16px;
@@ -485,19 +558,56 @@ button:disabled {
   gap: 12px;
   padding: 20px;
   background: rgba(8, 10, 12, 0.94);
+  overflow: auto;
+}
+
+.lightbox-body {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  max-width: 96vw;
 }
 
 .lightbox-photo {
-  grid-column: 2;
-  grid-row: 2;
   justify-self: center;
 }
 
 .lightbox img {
   display: block;
-  max-width: min(92vw, 1100px);
+  max-width: min(72vw, 980px);
   max-height: 78vh;
   object-fit: contain;
+}
+
+.lightbox-reasons {
+  margin: 0;
+  padding: 0 0 0 18px;
+  max-width: 280px;
+  color: var(--paper);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.lightbox-reasons li + li {
+  margin-top: 6px;
+}
+
+@media (max-width: 860px) {
+  .lightbox-body {
+    flex-direction: column;
+  }
+
+  .lightbox img {
+    max-width: min(92vw, 1100px);
+    max-height: 46vh;
+  }
+
+  .lightbox-reasons {
+    max-width: min(92vw, 520px);
+  }
 }
 
 .lightbox p {

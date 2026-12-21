@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
+import cv2
 from PIL import Image
 
 from phone_photo_cleaner.adb import (
@@ -23,7 +24,8 @@ from phone_photo_cleaner.adb import (
     require_device,
     trash_files,
 )
-from phone_photo_cleaner.pipeline import analyze_files, cleanup_review_media, make_preview, media_bytes
+from phone_photo_cleaner.pipeline import analyze_files, cleanup_review_media, make_preview, media_bytes, rescore_stale_photos
+from phone_photo_cleaner.quality import SCORE_VERSION, FaceScore, QualityScore, load_bgr, render_score_preview, resize_for_analysis, score_bgr, score_reasons
 from phone_photo_cleaner.report import build_incremental_plan, build_plan, write_json, write_markdown
 from phone_photo_cleaner.settings import apply_blur_threshold, load_settings, save_settings
 
@@ -45,6 +47,7 @@ class ReviewState:
         self.cache_dir = data_dir / "cache"
         self.preview_dir = data_dir / "previews"
         self.thumbs_dir = data_dir / "thumbs"
+        self.live_score_path = data_dir / "live_score.jpg"
         self.thumbs_dir.mkdir(parents=True, exist_ok=True)
         self.plan = self._load_json(self.plan_path, {"photo_count": 0, "group_count": 0, "groups": [], "delete_candidates": []})
         self.analysis = self._load_json(self.analysis_path, {"serial": serial, "photos": []})
@@ -132,6 +135,10 @@ class ReviewState:
         present = bool(snapshot["connected"])
         if not present:
             self.device_linked = False
+        elif not self.device_linked:
+            self._auto_connect(snapshot)
+            snapshot = device_snapshot(self.serial)
+            present = bool(snapshot["connected"])
         paused = bool(self.pending_batch or self.pending_delete or self.pending_inventory)
         pending = ""
         if self.pending_delete:
@@ -147,6 +154,22 @@ class ReviewState:
             "paused": paused,
             "pending": pending,
         }
+
+    def _auto_connect(self, snapshot: dict) -> None:
+        ready = [device for device in snapshot.get("devices") or [] if device.get("state") == "device"]
+        chosen = None
+        if self.serial and any(device["serial"] == self.serial for device in ready):
+            chosen = self.serial
+        elif len(ready) == 1:
+            analysis_serial = self.analysis.get("serial")
+            if not analysis_serial or analysis_serial == ready[0]["serial"]:
+                chosen = ready[0]["serial"]
+        if not chosen:
+            return
+        self.serial = chosen
+        self.device_linked = True
+        self._save_serial()
+        self._resume_pending()
 
     def connect_device(self, serial: str) -> dict:
         snapshot = device_snapshot(serial)
@@ -542,6 +565,7 @@ class ReviewState:
                         **member,
                         "action": action,
                         "reasons": reasons,
+                        "score_reasons": score_reasons(photo.get("quality") or {}, int(photo.get("size") or member.get("size") or 0)),
                         "favorite": favorite,
                         "selected": selected,
                         "thumb": f"/thumb?path={quote(remote, safe='')}",
@@ -638,6 +662,38 @@ class ReviewState:
 
     def preview_file(self, remote_path: str) -> Path:
         return self._ensure_preview(remote_path)
+
+    def scored_preview_jpeg(self, remote_path: str) -> bytes:
+        preview = self.preview_file(remote_path)
+        photo = self.photos[remote_path]
+        quality_data = photo.get("quality") or {}
+        image = resize_for_analysis(load_bgr(preview))
+        faces = [FaceScore(**face) for face in quality_data.get("faces") or []]
+        stale = int(quality_data.get("score_version") or 0) != SCORE_VERSION
+        missing_boxes = bool(quality_data.get("face_count")) and not any(face.w and face.h for face in faces)
+        if stale or missing_boxes or not quality_data:
+            quality = score_bgr(
+                image,
+                path=str(preview),
+                blur_threshold=float(self.settings.get("blur_threshold") or 60),
+            )
+        else:
+            quality = QualityScore(
+                path=str(preview),
+                width=int(quality_data.get("width") or image.shape[1]),
+                height=int(quality_data.get("height") or image.shape[0]),
+                sharpness=float(quality_data.get("sharpness") or 0),
+                face_count=int(quality_data.get("face_count") or 0),
+                eyes_open_ratio=float(quality_data.get("eyes_open_ratio") or 0),
+                face_sharpness=float(quality_data.get("face_sharpness") or 0),
+                blurry=bool(quality_data.get("blurry")),
+                faces=faces,
+            )
+        rendered = render_score_preview(image, quality, float(self.settings.get("blur_threshold") or 60))
+        ok, encoded = cv2.imencode(".jpg", rendered)
+        if not ok:
+            raise OSError("could not encode preview")
+        return encoded.tobytes()
 
     def thumb_path(self, remote_path: str) -> Path:
         photo = self.photos[remote_path]
@@ -901,10 +957,72 @@ class ReviewState:
                 "inventory_count": int(inventory.get("count", 0)),
                 "error": "",
                 "steps": self._empty_steps(),
+                "live": None,
+                "pulled": [],
             }
         thread = threading.Thread(target=self._run_batch, args=(take,), daemon=True)
         thread.start()
         return dict(self.batch)
+
+    def _publish_pulled(self, remote: str) -> None:
+        preview = self.preview_dir / f"{Path(remote).stem}.jpg"
+        if not preview.exists():
+            return
+        card = {"name": Path(remote).name, "stamp": time.time()}
+        with self.lock:
+            pulled = [item for item in self.batch.get("pulled") or [] if item.get("name") != card["name"]]
+            pulled.append(card)
+            self.batch["pulled"] = pulled
+
+    def pull_card_path(self, name: str) -> Path:
+        safe = Path(name).name
+        pulled = {item.get("name") for item in self.batch.get("pulled") or []}
+        live_name = (self.batch.get("live") or {}).get("name")
+        in_batch = any(Path(path).name == safe for path in self.current_batch)
+        if safe not in pulled and safe != live_name and not in_batch:
+            raise FileNotFoundError(safe)
+        preview = self.preview_dir / f"{Path(safe).stem}.jpg"
+        if preview.exists():
+            return preview
+        source = self.preview_dir / f"{Path(safe).stem}.source.jpg"
+        if source.exists():
+            return source
+        raise FileNotFoundError(safe)
+
+    def _publish_live_score(self, photo: dict) -> None:
+        preview = Path(photo.get("preview_path") or "")
+        if not preview.exists():
+            return
+        quality_data = photo.get("quality") or {}
+        faces = [FaceScore(**face) for face in quality_data.get("faces") or []]
+        quality = QualityScore(
+            path=str(preview),
+            width=int(quality_data.get("width") or 0),
+            height=int(quality_data.get("height") or 0),
+            sharpness=float(quality_data.get("sharpness") or 0),
+            face_count=int(quality_data.get("face_count") or 0),
+            eyes_open_ratio=float(quality_data.get("eyes_open_ratio") or 0),
+            face_sharpness=float(quality_data.get("face_sharpness") or 0),
+            blurry=bool(quality_data.get("blurry")),
+            faces=faces,
+        )
+        image = resize_for_analysis(load_bgr(preview))
+        rendered = render_score_preview(image, quality, float(self.settings.get("blur_threshold") or 60))
+        cv2.imwrite(str(self.live_score_path), rendered)
+        live = {
+            "name": Path(photo.get("remote_path") or preview.name).name,
+            "sharpness": round(quality.face_sharpness if quality.face_count else quality.sharpness, 1),
+            "face_count": quality.face_count,
+            "eyes_open_ratio": round(quality.eyes_open_ratio, 2),
+            "blurry": quality.blurry,
+            "stamp": time.time(),
+        }
+        with self.lock:
+            self.batch["live"] = live
+            scored_name = live["name"]
+            self.batch["pulled"] = [
+                item for item in self.batch.get("pulled") or [] if item.get("name") != scored_name
+            ]
 
     def _run_batch(self, files: list[dict]) -> None:
         def on_progress(stage: str, done: int, total: int, current: str = "") -> None:
@@ -926,6 +1044,8 @@ class ReviewState:
                     for earlier in ("preparing", "pulling", "scoring"):
                         earlier_total = steps[earlier]["total"] or 1
                         steps[earlier] = {"done": earlier_total, "total": earlier_total, "status": "done"}
+            if stage == "pulling" and current:
+                self._publish_pulled(current)
 
         try:
             serial = require_device(self.serial)
@@ -949,6 +1069,8 @@ class ReviewState:
                 progress_cb=on_progress,
                 thumbs_dir=self.thumbs_dir,
                 checkpoint_cb=checkpoint,
+                scored_cb=self._publish_live_score,
+                pulled_cb=self._publish_pulled,
             )
             merged = {item["remote_path"]: item for item in existing}
             for item in fresh:
@@ -1052,6 +1174,30 @@ def make_handler(state: ReviewState):
                 return
             if parsed.path == "/api/batch-progress":
                 self._json(200, {**state.batch, "plan": state.payload()})
+                return
+            if parsed.path == "/pull-card":
+                name = parse_qs(parsed.query).get("name", [""])[0]
+                try:
+                    image = state.pull_card_path(name)
+                    self._send(200, image.read_bytes(), "image/jpeg")
+                except (FileNotFoundError, OSError):
+                    self._json(404, {"error": "preview unavailable"})
+                return
+            if parsed.path == "/live-score":
+                if not state.live_score_path.exists():
+                    self._json(404, {"error": "no live preview"})
+                    return
+                self._send(200, state.live_score_path.read_bytes(), "image/jpeg")
+                return
+            if parsed.path == "/preview-score":
+                remote = parse_qs(parsed.query).get("path", [""])[0]
+                if remote not in state.photos:
+                    self._json(404, {"error": "unknown photo"})
+                    return
+                try:
+                    self._send(200, state.scored_preview_jpeg(remote), "image/jpeg")
+                except (FileNotFoundError, OSError, AdbError, ValueError, cv2.error):
+                    self._json(404, {"error": "preview unavailable"})
                 return
             if parsed.path in {"/thumb", "/preview"}:
                 remote = parse_qs(parsed.query).get("path", [""])[0]
@@ -1158,6 +1304,30 @@ def make_handler(state: ReviewState):
 def serve(data_dir: Path, host: str = "127.0.0.1", port: int = 8765, serial: str | None = None, open_browser: bool = True) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     state = ReviewState(data_dir, serial=serial)
+
+    def refresh_stale_scores() -> None:
+        try:
+            photos = list(state.analysis.get("photos") or [])
+            rescored = rescore_stale_photos(photos, blur_threshold=float(state.settings["blur_threshold"]))
+            if not rescored:
+                return
+            plan = build_plan(
+                photos,
+                max_distance=int(state.settings["max_distance"]),
+                settings=state.settings,
+            )
+            with state.lock:
+                if state.batch["running"] or state.progress["running"]:
+                    return
+                write_json(state.analysis_path, {"serial": state.analysis.get("serial"), "photos": photos})
+                write_json(state.plan_path, plan)
+                write_markdown(state.data_dir / "plan.md", plan)
+                state.reload_from_disk()
+            print(f"Rescored {rescored} photos with the current face checks")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Could not rescore photos: {exc}")
+
+    threading.Thread(target=refresh_stale_scores, daemon=True).start()
     if state.device_linked and (state.pending_batch or state.pending_inventory):
         state._resume_pending()
     elif state.pending_delete:
