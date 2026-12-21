@@ -1,0 +1,37 @@
+.gitignore
+  s_7bb0ca2806934f::t_916dddd81e7ef1 17
+src/phone_photo_cleaner/adb.py
+  s_7bb0ca2806934f::t_0c18449a3d5925 58,94,102-107,117-124,138-139,412,419-420,437,461-493,495-496,499-500,504-507,514,518-521,526-619,751,782,788-789,800,803,806-807,863,887-889,923,925-927,933-934
+src/phone_photo_cleaner/pipeline.py
+  s_7bb0ca2806934f::t_f524d766911a7f 387-389,391
+src/phone_photo_cleaner/review.py
+  s_7bb0ca2806934f::t_6df5b487bb2875 62,77,817,820,831-837,888-894,910,915-916,918,929-944,948,1292-1294
+src/phone_photo_cleaner/web/app.css
+  s_7bb0ca2806934f::t_ce55057b5b5790 54,67-78,96,102,111,116,119-120,200-219,298-299,303,307-308,312,336-341,349-376,731-754
+src/phone_photo_cleaner/web/app.js
+  s_7bb0ca2806934f::t_d51f0614aed913 67-80,104,122-126,163-164,169-180,337,345,349,353-358,385-387,420-421,529-531,534,536-539,542,548-550,553-554,560-563,571,688-689,691-751
+src/phone_photo_cleaner/web/index.html
+  s_7bb0ca2806934f::t_43add9d9c19356 6-7
+tests/test_device.py
+  s_7bb0ca2806934f::t_681fa9b965d35d 1-2,48,96,141,184,208-251,326-424
+tests/test_review.py
+  s_7bb0ca2806934f::t_d7ecd738ed7126 257,283-317
+tools/preview_helper/PreviewHelper.java
+  s_7bb0ca2806934f::t_5c308b14754bdb 56,68,71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "287e6ee3b8890a71927cbfce93fcbd3611342601",
+  "prompts": {},
+  "sessions": {
+    "s_7bb0ca2806934f": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "cd3c740c-6ab9-4f06-9f8e-83a7eeb6d483",
+        "model": "headless"
+      },
+      "human_author": "Daniel Darritchon <daniel.darritchon@front.com>"
+    }
+  }
+}
