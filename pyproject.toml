@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "open-photo-cleaner"
 version = "0.1.0"
-description = "Local Android photo cleanup over ADB: blurry shots, copies, and best-of-group keepers."
+description = "Android photo cleaner for duplicate gallery photos, burst shots, and freeing phone storage."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

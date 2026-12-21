@@ -1,6 +1,13 @@
 # Open Photo Cleaner
 
-Local Android photo cleanup over USB. The phone stays the source of truth. This computer scores copies, burst shots, and blurry frames, then a review page on `127.0.0.1` lets you confirm what leaves the phone. Nothing is uploaded.
+Android photo cleaner for duplicate gallery photos, burst shots, and blurry frames. Connect the phone over USB, review similar shots, and free storage after you confirm. Analysis stays on your computer. Nothing is uploaded.
+
+Use it to:
+
+- Clean an Android gallery and free phone space
+- Find duplicate and similar photos
+- Keep the best shot from a burst
+- Leave favorite photos untouched
 
 The command is `opc`. The older `ppc` command still works.
 
