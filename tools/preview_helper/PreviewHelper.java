@@ -53,6 +53,7 @@ public final class PreviewHelper {
                     Bitmap bitmap = decode(resolver, mediaId, path, maxSide);
                     if (bitmap == null) {
                         System.out.println(outName + " fail");
+                        System.out.flush();
                         continue;
                     }
                     Bitmap scaled = scale(bitmap, maxSide);
@@ -64,8 +65,10 @@ public final class PreviewHelper {
                     }
                     scaled.recycle();
                     System.out.println(outName + " ok");
+                    System.out.flush();
                 } catch (Exception exc) {
                     System.out.println(outName + " fail");
+                    System.out.flush();
                 }
             }
         }

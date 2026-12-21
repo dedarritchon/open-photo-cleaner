@@ -64,6 +64,20 @@ function stepPercent(step) {
   return Math.max(0, Math.min(100, Math.round((step.done / step.total) * 100)));
 }
 
+function batchDetail(batch) {
+  if (!batch || !batch.running) return "";
+  if (batch.stage === "preparing") return "Preparing the next photos.";
+  if (batch.stage === "pulling") {
+    const pulled = (batch.pulled || []).length;
+    if (!pulled) return "Making previews on the phone. Copying starts as soon as the first photo is ready.";
+    if (batch.total && batch.done >= batch.total) return "Checking the original files on the phone.";
+    return "Making previews and copying them over as they finish.";
+  }
+  if (batch.stage === "scoring" && !batch.live) return "Scoring the first photo.";
+  if (batch.stage === "grouping") return "Grouping similar photos.";
+  return "";
+}
+
 function batchProgress(batch) {
   const steps = Object.entries(STEP_LABELS).map(([key, label]) => {
     const step = (batch && batch.steps && batch.steps[key]) || { done: 0, total: 0, status: "pending" };
@@ -87,6 +101,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [lightbox, setLightbox] = useState(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [deleteWatch, setDeleteWatch] = useState(false);
   const [autoConfirmOpen, setAutoConfirmOpen] = useState(false);
   const [flight, setFlight] = useState(null);
   const seenLive = useRef("");
@@ -104,7 +119,11 @@ function App() {
     setPlan(next);
     if (next.device) setDevice(next.device);
     if (next.batch && next.batch.running) pollBatch();
-    if (next.progress && next.progress.running) pollProgress();
+    if (next.progress && next.progress.running) {
+      setConfirmOpen(true);
+      setDeleteWatch(true);
+      pollProgress();
+    }
     if (next.auto && next.auto.running) pollAuto();
   }
 
@@ -141,14 +160,24 @@ function App() {
     const payload = await response.json();
     setPlan((current) => ({ ...(current || {}), progress: payload, ...(payload.plan || {}) }));
     if (payload.running) {
+      setConfirmOpen(true);
+      setDeleteWatch(true);
       setTimeout(pollProgress, 250);
       return;
     }
     if (payload.plan) setPlan(payload.plan);
-    if (payload.errors && payload.errors.length) {
-      const permanent = Boolean(plan && plan.settings && plan.settings.delete_permanently);
-      setNotice(`${permanent ? "Permanently deleted" : "Moved"} ${payload.deleted.length} photos${permanent ? "" : " to Gallery trash"}. ${payload.errors.length} could not be ${permanent ? "deleted" : "moved"}.`);
-    }
+    setConfirmOpen(true);
+    setDeleteWatch(true);
+  }
+
+  async function pauseDeletes() {
+    const response = await fetch("/api/apply/pause", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const result = await response.json();
+    setPlan((current) => ({ ...(current || {}), progress: { ...(current && current.progress), ...result } }));
   }
 
   async function pollDevice() {
@@ -305,7 +334,7 @@ function App() {
   }
 
   async function applyDeletes() {
-    setConfirmOpen(false);
+    setDeleteWatch(true);
     const response = await fetch("/api/apply", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -313,10 +342,18 @@ function App() {
     });
     const result = await response.json();
     if (!response.ok) {
+      setDeleteWatch(false);
       setNotice(result.error || "Could not move the selected photos");
       return;
     }
+    setPlan((current) => ({ ...(current || {}), progress: result }));
     pollProgress();
+  }
+
+  function closeDeleteModal() {
+    if (plan && plan.progress && plan.progress.running) return;
+    setConfirmOpen(false);
+    setDeleteWatch(false);
   }
 
   const deviceCopy = useMemo(() => {
@@ -345,10 +382,9 @@ function App() {
   return html`
     <div class="app">
       <header class="top">
-        <div>
-          <p class="brand">Open Photo Cleaner</p>
-          <h1>Choose what stays on the phone</h1>
-          <p class="lede">Compare similar shots, keep the stronger ones, and remove the rest after you confirm.</p>
+        <div class="brand-lockup">
+          <img class="logo" src="/web/logo.png" alt="" />
+          <h1>OPC</h1>
         </div>
         ${showPhotos && plan ? html`
           <dl class="stats">
@@ -381,7 +417,8 @@ function App() {
                       <span>${progress.active ? progress.active.label : "Batch"}</span>
                       <span>${progress.active && progress.active.total ? `${progress.active.done} / ${progress.active.total}` : `${progress.overall}%`}</span>
                     </div>
-                    <div class="meter"><span style=${{ width: `${progress.overall}%` }}></span></div>
+                    <div class="meter ${progress.active && progress.active.done === 0 ? "waiting" : "busy"}"><span style=${{ width: `${progress.active && progress.active.done === 0 ? 28 : progress.overall}%` }}></span></div>
+                    ${batchDetail(plan.batch) ? html`<p class="step-current">${batchDetail(plan.batch)}</p>` : null}
                     <ol class="batch-stages">
                       ${progress.steps.map((step) => html`
                         <li class=${step.status}>${step.label}</li>
@@ -489,32 +526,41 @@ function App() {
           ${(() => {
             const pulled = (plan.batch && plan.batch.pulled) || [];
             const scoring = plan.batch && plan.batch.stage === "scoring";
-            const visible = pulled.slice(0, 18);
-            const cards = flight && !visible.some((card) => card.name === flight.name) ? [flight, ...visible] : visible;
+            const waiting = pulled.filter((card) => !flight || card.name !== flight.name);
+            const visible = waiting.slice(-17);
+            const cards = flight ? [...visible, flight] : waiting.slice(-18);
             if (!cards.length) return null;
             return html`
-            <p class="pull-stack-label">${scoring ? "Scoring takes the next photo from this stack" : "Pulled photos stack up here"} · ${pulled.length} waiting</p>
+            <p class="pull-stack-label">${scoring ? "Scoring takes the top photo from this stack" : "Pulled photos stack up here"} · ${pulled.length} waiting</p>
             <section class="pull-stack" aria-label="Photos waiting to be scored">
-              ${cards.slice(0, 18).map((card, index) => html`
+              ${cards.map((card, index) => {
+                const spin = `${(index - cards.length + 1) * 1.1}deg`;
+                const leaving = Boolean(flight && card.name === flight.name);
+                return html`
                 <img
                   key=${card.name}
-                  class=${flight && card.name === flight.name ? "departing" : ""}
+                  class=${leaving ? "departing" : ""}
                   src=${`/pull-card?name=${encodeURIComponent(card.name)}&t=${card.stamp}`}
                   alt=""
                   onError=${(event) => { event.currentTarget.style.visibility = "hidden"; }}
                   style=${{
                     left: `${16 + index * 14}px`,
-                    transform: `rotate(${(index - 6) * 1.1}deg)`,
-                    zIndex: flight && card.name === flight.name ? 30 : index + 1,
+                    transform: `rotate(${spin})`,
+                    zIndex: leaving ? 30 : index + 1,
+                    "--spin": spin,
                   }}
                 />
-              `)}
+              `;
+              })}
             </section>
             `;
           })()}
           ${plan.batch && plan.batch.live ? html`
             <section class="live-score">
-              <img class=${flight ? "arriving" : ""} src=${`/live-score?t=${plan.batch.live.stamp}`} alt="" />
+              <div class="live-score-photo">
+                <img class=${flight ? "arriving" : ""} src=${`/live-score?t=${plan.batch.live.stamp}`} alt="" />
+                <span class="scan-line" key=${plan.batch.live.stamp}></span>
+              </div>
               <div>
                 <p class="live-score-name">${plan.batch.live.name}</p>
                 <p>Focus score ${plan.batch.live.sharpness}</p>
@@ -522,7 +568,7 @@ function App() {
                 <p class=${plan.batch.live.blurry ? "live-score-warn" : ""}>${plan.batch.live.blurry ? "Looks unfocused. Soft areas on the face are painted red." : "Focus looks usable. Green boxes mark a detected face."}</p>
               </div>
             </section>
-          ` : html`<p class="batch-loading-label">Waiting for the first scored photo.</p>`}
+          ` : html`<p class="batch-loading-label">${batchDetail(plan.batch) || "Working on the next photos."}</p>`}
         </main>
       ` : showPhotos && plan ? html`
         <main>
@@ -588,12 +634,6 @@ function App() {
           <p>${plan.selected_count
             ? `${plan.selected_count} ${plan.selected_count === 1 ? "photo" : "photos"} selected, ${mb(plan.selected_bytes)}.`
             : "No photos selected."}</p>
-          ${plan.progress && (plan.progress.running || plan.progress.done) ? html`
-            <div class="progress">
-              <div class="track"><span style=${{ width: `${plan.progress.total ? Math.round((plan.progress.done / plan.progress.total) * 100) : 0}%` }}></span></div>
-              <p>${plan.progress.running ? `${plan.settings && plan.settings.delete_permanently ? "Deleting" : "Moving"} ${plan.progress.done} / ${plan.progress.total}${plan.progress.current ? ` · ${plan.progress.current}` : ""}` : `${plan.settings && plan.settings.delete_permanently ? "Deleted" : "Moved"} ${plan.progress.deleted.length} photos`}</p>
-            </div>
-          ` : null}
         </div>
         <button
           type="button"
@@ -645,20 +685,70 @@ function App() {
       </div>
     ` : null}
 
-    ${confirmOpen && plan ? html`
-      <div class="confirm-overlay" onClick=${(event) => { if (event.target === event.currentTarget) setConfirmOpen(false); }}>
+    ${(confirmOpen || deleteWatch) && plan ? html`
+      <div class="confirm-overlay" onClick=${(event) => { if (event.target === event.currentTarget) closeDeleteModal(); }}>
         <dialog open>
-          <h2>${plan.settings && plan.settings.delete_permanently ? "Permanently delete these photos?" : "Move these photos to Gallery trash?"}</h2>
-          <p>${plan.resume_delete
-            ? `Confirm again to finish the interrupted ${plan.settings && plan.settings.delete_permanently ? "delete" : "trash"}.`
-            : `${plan.selected_count} ${plan.selected_count === 1 ? "photo" : "photos"} selected, ${mb(plan.selected_bytes)}.`}</p>
-          <p>${plan.settings && plan.settings.delete_permanently
-            ? "They will be deleted immediately and cannot be restored from the phone trash."
-            : "They go to the phone Gallery trash, where they can be restored for about 30 days."}</p>
-          <div class="dialog-actions">
-            <button type="button" class="secondary" onClick=${() => setConfirmOpen(false)}>Cancel</button>
-            <button type="button" class="danger" onClick=${applyDeletes}>${plan.settings && plan.settings.delete_permanently ? "Delete permanently" : "Move to trash"}</button>
-          </div>
+          ${deleteWatch ? html`
+            ${(() => {
+              const permanent = Boolean(plan.settings && plan.settings.delete_permanently);
+              const progress = plan.progress || {};
+              const running = Boolean(progress.running);
+              const total = progress.total || 0;
+              const done = progress.done || 0;
+              const percent = total ? Math.round((done / total) * 100) : 0;
+              const errors = progress.errors || [];
+              const deleted = (progress.deleted || []).length;
+              const paused = Boolean(progress.paused) || Boolean(plan.resume_delete && !running);
+              const remaining = Math.max(0, (plan.selected_count || 0));
+              return html`
+                <h2>${running
+                  ? (permanent ? "Permanently delete these photos?" : "Move these photos to Gallery trash?")
+                  : paused
+                    ? (permanent ? "Delete paused" : "Trash paused")
+                    : (errors.length
+                      ? (permanent ? "Delete finished with errors" : "Trash finished with errors")
+                      : (permanent ? "Photos deleted" : "Photos moved to Gallery trash"))}</h2>
+                ${running ? html`<p>${permanent
+                  ? "They will be deleted immediately and cannot be restored from the phone trash."
+                  : "They go to the phone Gallery trash, where they can be restored for about 30 days."}</p>` : null}
+                <p class="delete-count">${running || paused ? `${done} / ${total}` : `${deleted} ${deleted === 1 ? "photo" : "photos"}`}</p>
+                <div class="meter ${running && done === 0 ? "waiting" : running ? "busy" : ""}">
+                  <span style=${{ width: `${running && done === 0 ? 28 : percent}%` }}></span>
+                </div>
+                <p class="delete-current">${running
+                  ? (progress.current || "Working on the phone…")
+                  : paused
+                    ? `${deleted} already ${permanent ? "deleted" : "moved"}. ${remaining} still selected. Resume continues with those remaining photos.`
+                    : (errors.length
+                      ? `${errors.length} could not be ${permanent ? "deleted" : "moved"}.`
+                      : (permanent ? "These photos were removed from the phone." : "They can be restored from Gallery trash for about 30 days."))}</p>
+                ${running ? html`
+                  <div class="dialog-actions">
+                    <button type="button" class="secondary" onClick=${pauseDeletes} disabled=${progress.current === "Pausing"}>
+                      ${progress.current === "Pausing" ? "Pausing…" : "Pause"}
+                    </button>
+                  </div>
+                ` : html`
+                  <div class="dialog-actions">
+                    <button type="button" class="secondary" onClick=${closeDeleteModal}>Close</button>
+                    ${paused ? html`<button type="button" class="danger" onClick=${applyDeletes}>Resume</button>` : null}
+                  </div>
+                `}
+              `;
+            })()}
+          ` : html`
+            <h2>${plan.settings && plan.settings.delete_permanently ? "Permanently delete these photos?" : "Move these photos to Gallery trash?"}</h2>
+            <p>${plan.resume_delete
+              ? `Confirm again to finish the interrupted ${plan.settings && plan.settings.delete_permanently ? "delete" : "trash"}.`
+              : `${plan.selected_count} ${plan.selected_count === 1 ? "photo" : "photos"} selected, ${mb(plan.selected_bytes)}.`}</p>
+            <p>${plan.settings && plan.settings.delete_permanently
+              ? "They will be deleted immediately and cannot be restored from the phone trash."
+              : "They go to the phone Gallery trash, where they can be restored for about 30 days."}</p>
+            <div class="dialog-actions">
+              <button type="button" class="secondary" onClick=${closeDeleteModal}>Cancel</button>
+              <button type="button" class="danger" onClick=${applyDeletes}>${plan.settings && plan.settings.delete_permanently ? "Delete permanently" : "Move to trash"}</button>
+            </div>
+          `}
         </dialog>
       </div>
     ` : null}

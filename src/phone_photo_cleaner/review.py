@@ -59,6 +59,7 @@ class ReviewState:
         self.pending_batch: list[dict] | None = None
         self.pending_delete: list[str] | None = None
         self.pending_permanent = False
+        self._delete_stop = threading.Event()
         self.pending_inventory = False
         self.pending_size = 1000
         self.paths_file = data_dir / "scan_paths.json"
@@ -73,6 +74,7 @@ class ReviewState:
         self.lock = threading.Lock()
         self.progress = {
             "running": False,
+            "paused": False,
             "done": 0,
             "total": 0,
             "current": "",
@@ -812,8 +814,10 @@ class ReviewState:
                     "permanent": permanent,
                 }
             )
+            self._delete_stop.clear()
             self.progress = {
                 "running": True,
+                "paused": False,
                 "done": 0,
                 "total": len(targets),
                 "current": "",
@@ -823,6 +827,13 @@ class ReviewState:
         thread = threading.Thread(target=self._apply_targets, args=(targets, permanent), daemon=True)
         thread.start()
         return dict(self.progress)
+
+    def pause_apply(self) -> dict:
+        with self.lock:
+            if self.progress.get("running"):
+                self.progress["current"] = "Pausing"
+                self._delete_stop.set()
+            return dict(self.progress)
 
     def _apply_targets(self, targets: list[str], permanent: bool = False) -> None:
         try:
@@ -874,7 +885,13 @@ class ReviewState:
                 self.progress["current"] = current
 
         try:
-            deleted, errors = trash_files(serial, targets, on_progress=on_progress, permanent=permanent)
+            deleted, errors = trash_files(
+                serial,
+                targets,
+                on_progress=on_progress,
+                permanent=permanent,
+                should_stop=self._delete_stop.is_set,
+            )
         except AdbError as exc:
             if not device_snapshot(serial)["connected"]:
                 with self.lock:
@@ -890,16 +907,17 @@ class ReviewState:
                         }
                     )
                     self.progress["running"] = False
+                    self.progress["paused"] = True
                     self.progress["current"] = ""
                     self.progress["errors"] = [{"path": targets[0] if targets else "", "error": "phone disconnected"}]
                 return
             deleted, errors = [], [{"path": path, "error": str(exc)} for path in targets]
+        stopped = self._delete_stop.is_set()
+        remaining = [path for path in targets if path not in set(deleted)]
         with self.lock:
-            self.progress["done"] = len(targets)
+            self.progress["done"] = len(deleted) if stopped else len(targets)
             self.progress["deleted"] = list(deleted)
             self.progress["errors"] = list(errors)
-
-        with self.lock:
             self.deleted.update(deleted)
             for path in deleted:
                 self.selected.discard(path)
@@ -908,9 +926,26 @@ class ReviewState:
                     self.deleted_sizes[path] = size
             self._save_deleted()
             self._save_selected()
+            if stopped and remaining:
+                self.pending_delete = remaining
+                self.pending_permanent = permanent
+                self._save_job(
+                    {
+                        "kind": "delete",
+                        "status": "paused",
+                        "serial": serial,
+                        "targets": remaining,
+                        "permanent": permanent,
+                    }
+                )
+                self.progress["running"] = False
+                self.progress["paused"] = True
+                self.progress["current"] = ""
+                return
             self._save_current_batch(sorted(self.current_batch), cleaned=True)
             self._clear_job()
             self.progress["running"] = False
+            self.progress["paused"] = False
             self.progress["current"] = ""
             self.cleanup_media()
 
@@ -1253,6 +1288,9 @@ def make_handler(state: ReviewState):
                     self._json(409, {"error": str(exc)})
                     return
                 self._json(200, progress)
+                return
+            if parsed.path == "/api/apply/pause":
+                self._json(200, state.pause_apply())
                 return
             if parsed.path == "/api/start":
                 size = int(payload.get("size") or state.settings.get("batch_size") or 1000)

@@ -14,3 +14,4 @@ cache/
 *.webp
 *.heic
 !tests/fixtures/**
+!src/phone_photo_cleaner/web/*.png

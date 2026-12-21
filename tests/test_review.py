@@ -254,7 +254,7 @@ def test_apply_reports_trash_progress_before_finishing(tmp_path: Path, monkeypat
     release = threading.Event()
     targets = ["/sdcard/DCIM/Camera/a.jpg", "/sdcard/DCIM/Camera/b.jpg"]
 
-    def fake_trash(serial, remote_paths, on_progress=None, permanent=False):
+    def fake_trash(serial, remote_paths, on_progress=None, permanent=False, should_stop=None):
         if on_progress:
             on_progress(0, len(remote_paths), "Checking photos")
             on_progress(1, len(remote_paths), remote_paths[0])
@@ -278,6 +278,41 @@ def test_apply_reports_trash_progress_before_finishing(tmp_path: Path, monkeypat
     assert state.progress["running"] is False
     assert state.progress["done"] == 2
     assert state.progress["deleted"] == targets
+
+
+def test_pause_apply_keeps_remaining_photos_for_resume(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        "phone_photo_cleaner.review.device_snapshot",
+        lambda serial=None: {"connected": True, "serial": serial or "abc", "devices": [], "error": ""},
+    )
+    monkeypatch.setattr("phone_photo_cleaner.review.require_device", lambda serial=None: serial or "abc")
+    monkeypatch.setattr("phone_photo_cleaner.review.list_favorite_paths", lambda serial: set())
+    started = threading.Event()
+    targets = ["/sdcard/DCIM/Camera/a.jpg", "/sdcard/DCIM/Camera/b.jpg"]
+
+    def fake_trash(serial, remote_paths, on_progress=None, permanent=False, should_stop=None):
+        if on_progress:
+            on_progress(1, len(remote_paths), remote_paths[0])
+        started.set()
+        deadline = time.time() + 2
+        while time.time() < deadline and not (should_stop and should_stop()):
+            time.sleep(0.01)
+        return [remote_paths[0]], []
+
+    monkeypatch.setattr("phone_photo_cleaner.review.trash_files", fake_trash)
+    state = ReviewState(tmp_path, serial="abc")
+    state.start_apply(targets)
+    assert started.wait(2)
+    state.pause_apply()
+    deadline = time.time() + 2
+    while state.progress["running"] and time.time() < deadline:
+        time.sleep(0.01)
+    assert state.progress["running"] is False
+    assert state.progress["paused"] is True
+    assert state.progress["deleted"] == [targets[0]]
+    assert state.pending_delete == [targets[1]]
+    assert targets[0] in state.deleted
+    assert targets[1] not in state.deleted
 
 
 def test_cleaned_batch_does_not_schedule_another_delete_wave(tmp_path: Path, monkeypatch):

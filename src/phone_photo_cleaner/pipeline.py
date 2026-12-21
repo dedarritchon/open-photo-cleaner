@@ -384,8 +384,11 @@ def analyze_files(
             )
         except (AdbError, OSError, KeyError, tarfile.TarError):
             failed = [job["remote_path"] for job in missing]
+        def on_hash(done: int, total: int, current: str) -> None:
+            report("pulling", len(missing_all), max(len(missing_all), 1), current)
+
         try:
-            hashes = remote_sha256(serial, [job["remote_path"] for job in missing])
+            hashes = remote_sha256(serial, [job["remote_path"] for job in missing], progress_cb=on_hash)
         except AdbError:
             hashes = {}
         for job in missing:
