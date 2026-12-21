@@ -1,0 +1,19 @@
+.github/workflows/test.yml
+  s_7bb0ca2806934f::t_fe46f70fb4cb0d 20-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aafc94b0b4c33c4a514a4e0dbdaf7cd638db002a",
+  "prompts": {},
+  "sessions": {
+    "s_7bb0ca2806934f": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "cd3c740c-6ab9-4f06-9f8e-83a7eeb6d483",
+        "model": "headless"
+      },
+      "human_author": "Daniel Darritchon <daniel.darritchon@front.com>"
+    }
+  }
+}
