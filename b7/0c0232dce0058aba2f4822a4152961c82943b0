@@ -1,0 +1,35 @@
+src/phone_photo_cleaner/ios.py
+  s_7bb0ca2806934f::t_ae77ae3947f43b 1-269
+src/phone_photo_cleaner/web/app.js
+  s_7bb0ca2806934f::t_3a6910bef62215 359,511-512,515-518,648,697,744,748-750,755
+tests/test_ios.py
+  s_7bb0ca2806934f::t_c2931448acfef8 1-83
+README.md
+  s_7bb0ca2806934f::t_65026d0e814842 47-48,50,140,142
+pyproject.toml
+  s_7bb0ca2806934f::t_e15933d929a478 19
+src/phone_photo_cleaner/cli.py
+  s_7bb0ca2806934f::t_16a5dce44ccaf8 14-15,22,287-289,309-310
+src/phone_photo_cleaner/device.py
+  s_7bb0ca2806934f::t_5cea8674c328b7 1-126
+src/phone_photo_cleaner/pipeline.py
+  s_7bb0ca2806934f::t_29e8b64a200250 22-23
+src/phone_photo_cleaner/review.py
+  s_7bb0ca2806934f::t_6b87e8c3bd7d60 17-18,207,213-218,221,276,634,636
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b70c0232dce0058aba2f4822a4152961c82943b0",
+  "prompts": {},
+  "sessions": {
+    "s_7bb0ca2806934f": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "cd3c740c-6ab9-4f06-9f8e-83a7eeb6d483",
+        "model": "headless"
+      },
+      "human_author": "Daniel Darritchon <daniel.darritchon@front.com>"
+    }
+  }
+}
