@@ -19,7 +19,8 @@ try:
 except ImportError:
     HEIC_SUPPORTED = False
 
-from phone_photo_cleaner.adb import AdbError, pull_file, pull_files_tar, pull_phone_previews, remote_sha256
+from phone_photo_cleaner.adb import AdbError, pull_files_tar
+from phone_photo_cleaner.device import pull_file, pull_phone_previews, remote_sha256
 from phone_photo_cleaner.duplicates import (
     center_phash_bgr,
     file_sha256,

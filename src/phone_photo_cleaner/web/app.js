@@ -356,6 +356,7 @@ function App() {
     setDeleteWatch(false);
   }
 
+  const iosPhone = Boolean(device && device.platform === "ios");
   const deviceCopy = useMemo(() => {
     if (!device) return "Checking phone connection…";
     if (device.error && !device.devices?.length) return device.error;
@@ -507,11 +508,14 @@ function App() {
               </span>
             </label>
             <label class="check">
-              <input type="checkbox" checked=${Boolean(plan.settings.delete_permanently)}
+              <input type="checkbox" checked=${Boolean(plan.settings.delete_permanently) || iosPhone}
+                disabled=${iosPhone}
                 onChange=${(event) => saveSettings({ ...plan.settings, delete_permanently: event.target.checked })} />
               <span>
-                <strong>Delete permanently instead of using Gallery trash</strong>
-                ${" "}Off by default. When this is on, confirmed photos are removed immediately and cannot be restored from the phone trash. Favorites are still kept.
+                <strong>${iosPhone ? "iPhone deletes remove the photo file over USB" : "Delete permanently instead of using Gallery trash"}</strong>
+                ${" "}${iosPhone
+                  ? "A USB connection cannot move photos to Recently Deleted. Confirmed photos are removed from the iPhone. Favorites are still kept."
+                  : "Off by default. When this is on, confirmed photos are removed immediately and cannot be restored from the phone trash. Favorites are still kept."}
               </span>
             </label>
           </div>
@@ -641,7 +645,7 @@ function App() {
           disabled=${plan.selected_count === 0 || Boolean(plan.progress && plan.progress.running) || batchRunning || Boolean(plan.auto && plan.auto.running)}
           onClick=${() => setConfirmOpen(true)}
         >
-          ${plan.settings && plan.settings.delete_permanently ? "Delete selected permanently" : "Move selected to trash"}
+          ${iosPhone || (plan.settings && plan.settings.delete_permanently) ? "Delete selected from the phone" : "Move selected to trash"}
         </button>
       </footer>
     ` : null}
@@ -690,7 +694,7 @@ function App() {
         <dialog open>
           ${deleteWatch ? html`
             ${(() => {
-              const permanent = Boolean(plan.settings && plan.settings.delete_permanently);
+              const permanent = iosPhone || Boolean(plan.settings && plan.settings.delete_permanently);
               const progress = plan.progress || {};
               const running = Boolean(progress.running);
               const total = progress.total || 0;
@@ -737,16 +741,18 @@ function App() {
               `;
             })()}
           ` : html`
-            <h2>${plan.settings && plan.settings.delete_permanently ? "Permanently delete these photos?" : "Move these photos to Gallery trash?"}</h2>
+            <h2>${iosPhone || (plan.settings && plan.settings.delete_permanently) ? "Permanently delete these photos?" : "Move these photos to Gallery trash?"}</h2>
             <p>${plan.resume_delete
               ? `Confirm again to finish the interrupted ${plan.settings && plan.settings.delete_permanently ? "delete" : "trash"}.`
               : `${plan.selected_count} ${plan.selected_count === 1 ? "photo" : "photos"} selected, ${mb(plan.selected_bytes)}.`}</p>
-            <p>${plan.settings && plan.settings.delete_permanently
+            <p>${iosPhone
+              ? "They will be removed from the iPhone over USB. This connection cannot place them in Recently Deleted."
+              : plan.settings && plan.settings.delete_permanently
               ? "They will be deleted immediately and cannot be restored from the phone trash."
               : "They go to the phone Gallery trash, where they can be restored for about 30 days."}</p>
             <div class="dialog-actions">
               <button type="button" class="secondary" onClick=${closeDeleteModal}>Cancel</button>
-              <button type="button" class="danger" onClick=${applyDeletes}>${plan.settings && plan.settings.delete_permanently ? "Delete permanently" : "Move to trash"}</button>
+              <button type="button" class="danger" onClick=${applyDeletes}>${iosPhone || (plan.settings && plan.settings.delete_permanently) ? "Delete permanently" : "Move to trash"}</button>
             </div>
           `}
         </dialog>

@@ -44,10 +44,10 @@ Speed depends on the phone, the cable, photo size, and whether scores are alread
 ## Requirements
 
 - Python 3.10 or newer
-- Android platform tools (`adb`)
-- Android 11 or newer, with USB debugging
+- For Android: platform tools (`adb`), Android 11 or newer, and USB debugging
+- For iPhone: a USB cable, the phone unlocked, and Trust accepted on the phone
 
-This tool does not support iPhone.
+iPhone support works over USB without a companion app. The tool reads the photo library database to keep favorites. A USB delete removes the photo file from the iPhone. It cannot move that photo to Recently Deleted.
 
 ## Install
 
@@ -137,8 +137,9 @@ opc delete --apply --yes
 
 ## Known limits
 
-- Android only. iPhone is not supported.
+- Android and iPhone are supported over USB. iPhone delete removes the file and does not use Recently Deleted.
 - Gallery trash requires Android 11 or newer. Older phones stop instead of permanently deleting files.
+- iPhone photos that exist only in iCloud are skipped until the original is on the phone.
 - The default folder is the camera roll. Screenshots and WhatsApp can be selected one folder at a time. Removable SD cards are not scanned.
 - Grouping is a local heuristic. Review close groups before confirming trash.
 - Wireless ADB is optional. USB is the supported path.

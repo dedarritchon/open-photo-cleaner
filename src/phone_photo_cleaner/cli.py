@@ -11,15 +11,15 @@ from pathlib import Path
 import shutil
 import time
 
-from phone_photo_cleaner.adb import (
-    AdbError,
-    trash_files,
+from phone_photo_cleaner.adb import AdbError
+from phone_photo_cleaner.device import (
     list_devices,
     list_favorite_paths,
     list_images,
     mark_favorites,
     phone_paths,
     require_device,
+    trash_files,
 )
 from phone_photo_cleaner.quality import SCORE_VERSION, FaceModelError, ensure_face_model
 from phone_photo_cleaner.pipeline import analyze_files, rescore_stale_photos
@@ -281,11 +281,12 @@ def _adb_install_hint() -> str:
 
 
 def choose_device(serial: str | None, wait_seconds: int = 60) -> str:
-    if not shutil.which("adb"):
-        raise AdbError(_adb_install_hint())
     deadline = time.time() + wait_seconds
     while True:
         devices = list_devices()
+        if not devices and not shutil.which("adb"):
+            # An iPhone can still appear over USB when adb is not installed.
+            pass
         ready = [device for device in devices if device.get("state") == "device"]
         if serial:
             return require_device(serial)
@@ -305,8 +306,8 @@ def choose_device(serial: str | None, wait_seconds: int = 60) -> str:
         if time.time() >= deadline:
             if unauthorized:
                 raise AdbError("phone is connected but unauthorized; accept the USB debugging prompt")
-            raise AdbError("no authorized Android device found")
-        print("Waiting for an authorized phone. Enable USB debugging and accept the prompt.")
+            raise AdbError("no authorized phone found. Connect an Android phone with USB debugging, or an iPhone and tap Trust.")
+        print("Waiting for a phone. On Android, enable USB debugging. On iPhone, unlock it and tap Trust.")
         time.sleep(2)
 
 

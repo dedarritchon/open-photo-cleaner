@@ -14,8 +14,8 @@ from urllib.parse import parse_qs, quote, urlparse
 import cv2
 from PIL import Image
 
-from phone_photo_cleaner.adb import (
-    AdbError,
+from phone_photo_cleaner.adb import AdbError
+from phone_photo_cleaner.device import (
     device_snapshot,
     list_favorite_paths,
     mark_favorites,
@@ -204,16 +204,21 @@ class ReviewState:
             self.start_next_batch(files=files)
 
     def scan_paths(self) -> list[str]:
-        from phone_photo_cleaner.cli import DEFAULT_PATHS
+        from phone_photo_cleaner.device import default_paths, is_ios
 
         if self.paths_file.exists():
             try:
                 paths = json.loads(self.paths_file.read_text(encoding="utf-8")).get("paths") or []
                 if paths:
-                    return [str(path) for path in paths]
+                    cleaned = [str(path) for path in paths]
+                    if is_ios(self.serial) and not all(path.startswith("/DCIM") for path in cleaned):
+                        return default_paths(self.serial)
+                    if not is_ios(self.serial) and any(path.startswith("/DCIM") for path in cleaned):
+                        return default_paths(self.serial)
+                    return cleaned
             except json.JSONDecodeError:
                 pass
-        return list(DEFAULT_PATHS)
+        return default_paths(self.serial)
 
     def set_scan_paths(self, paths: list[str]) -> list[str]:
         cleaned = [str(path) for path in paths if str(path).startswith("/")]
@@ -268,7 +273,7 @@ class ReviewState:
                 and inventory.get("paths") == self.scan_paths()
             ):
                 return inventory
-        from phone_photo_cleaner.adb import list_images
+        from phone_photo_cleaner.device import list_images
 
         paths = self.scan_paths()
         files = list_images(serial, paths)
@@ -626,9 +631,9 @@ class ReviewState:
         return self._folder_analyzed_count() < inventory_count
 
     def scan_folders(self) -> list[dict[str, str]]:
-        from phone_photo_cleaner.cli import SCAN_FOLDERS
+        from phone_photo_cleaner.device import scan_folders
 
-        return list(SCAN_FOLDERS)
+        return scan_folders(self.serial)
 
     def set_selected(self, remote_path: str, selected: bool) -> None:
         if remote_path not in self.photos or remote_path in self.deleted:

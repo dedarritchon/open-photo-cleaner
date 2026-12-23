@@ -16,6 +16,7 @@ dependencies = [
   "pillow-heif>=0.16",
   "ImageHash>=4.3",
   "mediapipe>=0.10",
+  "pymobiledevice3>=4.0",
 ]
 
 [project.urls]
